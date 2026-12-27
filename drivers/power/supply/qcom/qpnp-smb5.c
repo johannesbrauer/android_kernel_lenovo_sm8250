@@ -917,6 +917,7 @@ static enum power_supply_property smb5_usb_props[] = {
 	POWER_SUPPLY_PROP_APSD_TIMEOUT,
 	POWER_SUPPLY_PROP_CHARGER_STATUS,
 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_SETTLED,
+	POWER_SUPPLY_PROP_POWER_NOW,
 };
 
 static int smb5_usb_get_prop(struct power_supply *psy,
@@ -1085,6 +1086,9 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 				val->intval = (buff[1] << 8 | buff[0]) * 1038;
 		}
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		val->intval = chg->usb_power_now_mw;
+		break;
 	default:
 		pr_err("get prop %d is not supported in usb\n", psp);
 		rc = -EINVAL;
@@ -1179,6 +1183,24 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		chg->apsd_ext_timeout = false;
 		smblib_rerun_apsd(chg);
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		/*
+		 * hvdcp_opti QC3.5 auth-success rating store (table
+		 * idx 0x4c): the binary writes power_limit_w * 1000
+		 * (mW; 18/27/40 W classes, s_qc3p5_auth_on_entry
+		 * disasm @0x136458 mul w1,w20,#0x3e8, logged as
+		 * "Failed to set power rating"). Stock kernel
+		 * existence of this node is unverified (E22 usb keys
+		 * not captured), so this is a store-only property:
+		 * keep the raw written mW value, readable back, with
+		 * negative/over-range writes rejected. No stock
+		 * consumer is known; nothing else consumes it here.
+		 */
+		if (val->intval < 0 || val->intval > 100000)
+			rc = -EINVAL;
+		else
+			chg->usb_power_now_mw = val->intval;
+		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
 		rc = -EINVAL;
@@ -1198,6 +1220,7 @@ static int smb5_usb_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT:
 	case POWER_SUPPLY_PROP_ADAPTER_CC_MODE:
 	case POWER_SUPPLY_PROP_APSD_RERUN:
+	case POWER_SUPPLY_PROP_POWER_NOW:
 		return 1;
 	default:
 		break;

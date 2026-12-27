@@ -422,6 +422,9 @@ struct smb_charger {
 	int	adapter_cc_mode;
 	int	thermal_overheat;
 
+	/* hvdcp_opti QC3.5 auth rating store (usb/power_now, mW) */
+	int	usb_power_now_mw;
+
 	/* regulators */
 	struct smb_regulator	*vbus_vreg;
 	struct smb_regulator	*vconn_vreg;
