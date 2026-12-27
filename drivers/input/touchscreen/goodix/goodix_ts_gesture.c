@@ -26,7 +26,7 @@
 #include <linux/delay.h>
 #include <linux/atomic.h>
 #include "goodix_ts_core.h"
-#include <linux/irqnr.h>
+#include <linux/device.h>
 #define GSX_GESTURE_CMD				0x08
 #define GSX_GESTURE_EXIT_CMD			0x0A
 
@@ -49,6 +49,9 @@
  */
 struct gesture_module {
 	atomic_t registered;
+	bool wake_enabled;
+	bool wake_armed; /* protected by goodix_modules.mutex */
+	struct device *tp_dev;
 	unsigned int kobj_initialized;
 	rwlock_t rwlock;
 	unsigned char gesture_type[GSX_GESTURE_TYPE_LEN];
@@ -59,7 +62,39 @@ struct gesture_module {
 };
 
 static int gsx_switch_gesture_mode(struct goodix_ts_device *ts_dev, int flag);
-static struct gesture_module *gsx_gesture; /*allocated in gesture init module*/
+static struct gesture_module *gsx_gesture;
+
+static ssize_t gesture_on_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 READ_ONCE(gsx_gesture->wake_enabled));
+}
+
+static ssize_t gesture_on_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	bool enable;
+	int ret = kstrtobool(buf, &enable);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(gsx_gesture->wake_enabled, enable);
+	return count;
+}
+static DEVICE_ATTR_RW(gesture_on);
+
+static struct attribute *touch_attrs[] = {
+	&dev_attr_gesture_on.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(touch);
+
+static struct class touch_class = {
+	.name = "touch",
+	.owner = THIS_MODULE,
+	.dev_groups = touch_groups,
+};
 
 /**
  * gsx_gesture_type_show - show valid gesture type
@@ -324,7 +359,7 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 	u8 temp_data[GSX_MAX_KEY_DATA_LEN];
 	struct goodix_ts_device *ts_dev = core_data->ts_dev;
 
-	if (atomic_read(&core_data->suspended) == 0)
+	if (!gsx_gesture->wake_armed)
 		return EVT_CONTINUE;
 
 	if (!ts_dev->reg.gesture) {
@@ -358,7 +393,8 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 
 	gsx_type = temp_data[2];
 
-	if (QUERYBIT(gsx_gesture->gesture_type, gsx_type)) {
+	if (READ_ONCE(gsx_gesture->wake_enabled) &&
+	    QUERYBIT(gsx_gesture->gesture_type, gsx_type)) {
 		/* do resume routine */
 		ts_info("Gesture match success, resume IC");
 		input_report_key(core_data->input_dev, KEY_POWER, 1);
@@ -397,16 +433,23 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *core_data,
 		ts_err("Uninitialized  hw_ops");
 		return 0;
 	}
-	ts_info("Try set IC in gesture mode");
-	atomic_set(&core_data->suspended, 1);
+	if (gsx_gesture->wake_armed)
+		return EVT_CANCEL_SUSPEND;
+	if (!READ_ONCE(gsx_gesture->wake_enabled) ||
+	    atomic_read(&core_data->suspended))
+		return EVT_CONTINUE;
 
 	ret = enable_irq_wake(core_data->irq);
 	if (ret)
-		ts_err("enable irq wake fail");
-
+		return EVT_CONTINUE;
 	ret = gsx_switch_gesture_mode(core_data->ts_dev, ENTER_GESTURE_MODE);
-	if (ret != 0)
-		ts_err("failed enter gesture mode");
+	if (ret) {
+		disable_irq_wake(core_data->irq);
+		return EVT_CONTINUE;
+	}
+
+	gsx_gesture->wake_armed = true;
+	atomic_set(&core_data->suspended, 1);
 	return EVT_CANCEL_SUSPEND;
 }
 
@@ -415,23 +458,21 @@ static int gsx_gesture_before_resume(struct goodix_ts_core *core_data,
 {
 	int ret;
 	const struct goodix_ts_hw_ops *hw_ops = core_data->ts_dev->hw_ops;
-	struct irq_desc *desc = irq_to_desc(core_data->irq);
-	if (hw_ops == NULL) {
-		ts_err("Uninitialized hw_ops");
-		return 0;
-	}
-	if (desc->wake_depth == 0) {
-			ts_err("goodix Unbalanced IRQ %d wake disable\n", core_data->irq);
-			}
-	else{
+
+	/* Follow the suspend path even if the setting changed in sleep. */
+	if (!gsx_gesture->wake_armed)
+		return EVT_CONTINUE;
+
+	gsx_gesture->wake_armed = false;
 	ret = disable_irq_wake(core_data->irq);
 	if (ret)
 		ts_err("disable irq wake fail");
-	}
 
-	core_data->ts_dev->hw_ops->resume(core_data->ts_dev);
+	if (hw_ops && hw_ops->resume)
+		hw_ops->resume(core_data->ts_dev);
 	ts_info("Exit from gesture mode");
 	atomic_set(&core_data->suspended, 0);
+	goodix_ts_blocking_notify(NOTIFY_RESUME, NULL);
 	return EVT_CANCEL_RESUME;
 }
 
@@ -446,11 +487,13 @@ static struct goodix_ext_module_funcs gsx_gesture_funcs = {
 static int __init goodix_gsx_gesture_init(void)
 {
 	/* initialize core_data->ts_dev->gesture_cmd */
+	struct device *dev;
 	int result;
+
 	ts_info("gesture module init");
 	gsx_gesture = kzalloc(sizeof(struct gesture_module), GFP_KERNEL);
 	if (!gsx_gesture)
-		result = -ENOMEM;
+		return -ENOMEM;
 	gsx_gesture->module.funcs = &gsx_gesture_funcs;
 	gsx_gesture->module.priority = EXTMOD_PRIO_GESTURE;
 	gsx_gesture->module.name = "Goodix_gsx_gesture";
@@ -458,16 +501,36 @@ static int __init goodix_gsx_gesture_init(void)
 	gsx_gesture->kobj_initialized = 0;
 	atomic_set(&gsx_gesture->registered, 0);
 	rwlock_init(&gsx_gesture->rwlock);
-	result = goodix_register_ext_module(&(gsx_gesture->module));
-	if (result == 0)
-		atomic_set(&gsx_gesture->registered, 1);
+	result = class_register(&touch_class);
+	if (result)
+		goto free_gesture;
+	dev = device_create(&touch_class, NULL, 0, NULL, "tp_dev");
+	if (IS_ERR(dev)) {
+		result = PTR_ERR(dev);
+		goto unregister_class;
+	}
 
+	gsx_gesture->tp_dev = dev;
+	result = goodix_register_ext_module(&gsx_gesture->module);
+	if (!result) {
+		atomic_set(&gsx_gesture->registered, 1);
+		return 0;
+	}
+
+	gsx_gesture->tp_dev = NULL;
+	device_unregister(dev);
+unregister_class:
+	class_unregister(&touch_class);
+free_gesture:
+	kfree(gsx_gesture);
+	gsx_gesture = NULL;
 	return result;
 }
 
 static void __exit goodix_gsx_gesture_exit(void)
 {
 	int i, ret;
+
 	ts_info("gesture module exit");
 	if (atomic_read(&gsx_gesture->registered)) {
 		ret = goodix_unregister_ext_module(&gsx_gesture->module);
@@ -480,8 +543,12 @@ static void __exit goodix_gsx_gesture_exit(void)
 
 		kobject_put(&gsx_gesture->module.kobj);
 	}
+	if (gsx_gesture->tp_dev)
+		device_unregister(gsx_gesture->tp_dev);
+	class_unregister(&touch_class);
 
 	kfree(gsx_gesture);
+	gsx_gesture = NULL;
 }
 
 module_init(goodix_gsx_gesture_init);
