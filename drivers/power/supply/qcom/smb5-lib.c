@@ -2360,10 +2360,19 @@ int smblib_get_prop_batt_health(struct smb_charger *chg,
 		val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
 	else if (stat & BAT_TEMP_STATUS_COLD_SOFT_BIT)
 		val->intval = POWER_SUPPLY_HEALTH_COOL;
-	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT)
+	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT) {
+		/* Ignore spurious BATIF Warm only in the normal BQ band.
+		 * The IRQ arbiter reads this helper, not battery/health.
+		 */
 		val->intval = POWER_SUPPLY_HEALTH_WARM;
-	else
+		if (chg->sw_jeita_enabled && chg->exfg_psy &&
+		    !smblib_get_prop_from_exfg(chg, POWER_SUPPLY_PROP_TEMP,
+					       &pval) &&
+		    pval.intval > 150 && pval.intval <= 450)
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+	} else {
 		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+	}
 
 done:
 	return rc;
@@ -8593,8 +8602,8 @@ int smblib_deinit(struct smb_charger *chg)
 			power_supply_put(chg->exfg_psy);
 			chg->exfg_psy = NULL;
 		}
-		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();
+		smblib_destroy_votables(chg);
 		qcom_batt_deinit();
 		break;
 	case PARALLEL_SLAVE:

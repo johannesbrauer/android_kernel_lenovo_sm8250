@@ -1903,9 +1903,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		if (!rc && val->intval == POWER_SUPPLY_HEALTH_OVERHEAT) {
 			union power_supply_propval temp;
 
-			if (!smblib_get_prop_from_bms(chg,
+			if (chg->exfg_psy && !smblib_get_prop_from_exfg(chg,
 					POWER_SUPPLY_PROP_TEMP, &temp) &&
-					temp.intval < 450)
+					temp.intval > 0 && temp.intval < 450)
 				val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		}
 		break;
@@ -2001,7 +2001,7 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		if (chg->typec_mode == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
 			val->intval = DEBUG_ACCESSORY_TEMP_DECIDEGC;
 		else
-			rc = smblib_get_prop_from_bms(chg,
+			rc = smblib_get_prop_from_exfg(chg,
 						POWER_SUPPLY_PROP_TEMP, val);
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
