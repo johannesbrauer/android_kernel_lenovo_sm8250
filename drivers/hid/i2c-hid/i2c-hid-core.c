@@ -216,6 +216,13 @@ static const struct i2c_hid_quirks {
 		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ I2C_VENDOR_ID_RAYDIUM, I2C_PRODUCT_ID_RAYDIUM_4B33,
 		I2C_HID_QUIRK_DELAY_AFTER_SLEEP },
+	/*
+	 * The keyboard MCU reports dock attachment over its input IRQ
+	 * even with all keyboard input devices unregistered. Runtime
+	 * suspend would put it to sleep and mask that same IRQ.
+	 */
+	{ USB_VENDOR_ID_LENOVO, LENOVO_KB_PRODUCT_ID,
+		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ USB_VENDOR_ID_LG, I2C_DEVICE_ID_LG_8001,
 		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ USB_VENDOR_ID_ELAN, HID_ANY_ID,
