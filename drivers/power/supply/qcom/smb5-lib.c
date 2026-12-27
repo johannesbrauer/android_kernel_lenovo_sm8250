@@ -1019,6 +1019,38 @@ void smblib_scale_batt_capacity(struct smb_charger *chg,
 	val->intval = scaled;
 }
 
+/*
+ * Stock ZUI15 float-voltage ladder by external-gauge cycle count
+ * (smb5_batt_get_prop VOLTAGE_MAX @0x8bdc7b0 and the battery-maintain
+ * store @0x8bdd188, both reading the cycle count via
+ * smblib_get_prop_from_exfg @0x8bde258):
+ *   cycles < 150: 4400000 uV, < 400: 4350000 uV,
+ *   < 410: 4300000 uV, otherwise: 4200000 uV.
+ * Returns a negative error when the cycle count cannot be read;
+ * callers then keep the pre-existing FV vote/seed unchanged.
+ */
+int smblib_get_fv_by_cycle_count(struct smb_charger *chg, int *fv_uv)
+{
+	union power_supply_propval cycle_val = { 0 };
+	int rc;
+
+	rc = smblib_get_prop_from_exfg(chg, POWER_SUPPLY_PROP_CYCLE_COUNT,
+				       &cycle_val);
+	if (rc < 0)
+		return rc;
+
+	if (cycle_val.intval < 150)
+		*fv_uv = 4400000;
+	else if (cycle_val.intval < 400)
+		*fv_uv = 4350000;
+	else if (cycle_val.intval < 410)
+		*fv_uv = 4300000;
+	else
+		*fv_uv = 4200000;
+
+	return 0;
+}
+
 void smblib_apsd_enable(struct smb_charger *chg, bool enable)
 {
 	int rc;

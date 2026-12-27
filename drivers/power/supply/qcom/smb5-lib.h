@@ -840,6 +840,7 @@ int smblib_get_prop_from_exfg(struct smb_charger *chg,
 				union power_supply_propval *val);
 void smblib_scale_batt_capacity(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_get_fv_by_cycle_count(struct smb_charger *chg, int *fv_uv);
 int smblib_get_iio_channel(struct smb_charger *chg, const char *propname,
 					struct iio_channel **chan);
 int smblib_read_iio_channel(struct smb_charger *chg, struct iio_channel *chan,

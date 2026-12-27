@@ -1903,9 +1903,30 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = get_client_vote(chg->fv_votable,
 					      QNOVO_VOTER);
-		if (val->intval < 0)
-			val->intval = get_client_vote(chg->fv_votable,
-						      BATT_PROFILE_VOTER);
+		if (val->intval < 0) {
+			int fv_uv;
+
+			/*
+			 * Stock returns the cycle-count ladder here
+			 * (@0x8bdc7b0). Refresh the BATT_PROFILE vote
+			 * as well: stock's FG issues a VOLTAGE_MAX
+			 * set that latches the ladder, this tree's FG
+			 * never does, so without this the ladder would
+			 * only be reported, never programmed. The
+			 * voter ignores identical votes, so repeated
+			 * reads do not rewrite the register.
+			 */
+			if (!smblib_get_fv_by_cycle_count(chg, &fv_uv)) {
+				chg->batt_profile_fv_uv = fv_uv;
+				vote(chg->fv_votable, BATT_PROFILE_VOTER,
+				     true, fv_uv);
+				val->intval = fv_uv;
+			} else {
+				val->intval = get_client_vote(
+						chg->fv_votable,
+						BATT_PROFILE_VOTER);
+			}
+		}
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		val->intval = get_client_vote_locked(chg->fv_votable,
@@ -2062,10 +2083,22 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
 		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		chg->batt_profile_fv_uv = val->intval;
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX: {
+		int fv_uv;
+
+		/*
+		 * Stock latches the cycle-count ladder instead of the
+		 * incoming value (@0x8bdcfe0 votes the cached ladder
+		 * FV; the incoming profile value is only logged).
+		 * Keep the incoming-value behaviour only when no
+		 * cycle count can be read.
+		 */
+		if (smblib_get_fv_by_cycle_count(chg, &fv_uv) < 0)
+			fv_uv = val->intval;
+		chg->batt_profile_fv_uv = fv_uv;
+		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, fv_uv);
 		break;
+	}
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		if (val->intval == -EINVAL) {
 			vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
@@ -2981,6 +3014,13 @@ static int smb5_init_hw(struct smb5 *chip)
 	vote(chg->fcc_votable,
 		BATT_PROFILE_VOTER, chg->batt_profile_fcc_ua > 0,
 		chg->batt_profile_fcc_ua);
+	{
+		int fv_uv;
+
+		/* Seed with the stock cycle-count ladder when readable. */
+		if (!smblib_get_fv_by_cycle_count(chg, &fv_uv))
+			chg->batt_profile_fv_uv = fv_uv;
+	}
 	vote(chg->fv_votable,
 		BATT_PROFILE_VOTER, chg->batt_profile_fv_uv > 0,
 		chg->batt_profile_fv_uv);
