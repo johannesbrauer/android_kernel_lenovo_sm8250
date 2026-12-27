@@ -2481,6 +2481,12 @@ int smblib_get_batt_current_now(struct smb_charger *chg,
 {
 	int rc;
 
+	/* The pack gauge already reports positive charging current. */
+	if (chg->exfg_psy &&
+	    !power_supply_get_property(chg->exfg_psy,
+				       POWER_SUPPLY_PROP_CURRENT_NOW, val))
+		return 0;
+
 	rc = smblib_get_prop_from_bms(chg,
 			POWER_SUPPLY_PROP_CURRENT_NOW, val);
 	if (!rc)
