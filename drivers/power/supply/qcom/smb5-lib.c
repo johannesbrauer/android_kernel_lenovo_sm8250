@@ -1026,18 +1026,30 @@ void smblib_scale_batt_capacity(struct smb_charger *chg,
  * smblib_get_prop_from_exfg @0x8bde258):
  *   cycles < 150: 4400000 uV, < 400: 4350000 uV,
  *   < 410: 4300000 uV, otherwise: 4200000 uV.
- * Returns a negative error when the cycle count cannot be read;
- * callers then keep the pre-existing FV vote/seed unchanged.
+ *
+ * Exfg-only source, mirroring smblib_scale_batt_capacity(): never
+ * fall back to the internal BMS/FG cycle count. The FG counter is a
+ * bucket average that successfully returns 0 before profile-load
+ * recovery, which would latch the 4.4V tier at init seed time while
+ * the BQ has not bound yet (independent review round1, M1).
+ * Returns -ENODATA when no trustworthy cycle count is available
+ * (no exfg, read error, negative count); callers then keep the
+ * pre-existing FV vote/seed/incoming value unchanged, and a later
+ * VOLTAGE_MAX get refreshes the vote once exfg is readable.
  */
 int smblib_get_fv_by_cycle_count(struct smb_charger *chg, int *fv_uv)
 {
 	union power_supply_propval cycle_val = { 0 };
 	int rc;
 
-	rc = smblib_get_prop_from_exfg(chg, POWER_SUPPLY_PROP_CYCLE_COUNT,
+	if (!chg->exfg_psy)
+		return -ENODATA;
+
+	rc = power_supply_get_property(chg->exfg_psy,
+				       POWER_SUPPLY_PROP_CYCLE_COUNT,
 				       &cycle_val);
-	if (rc < 0)
-		return rc;
+	if (rc < 0 || cycle_val.intval < 0)
+		return -ENODATA;
 
 	if (cycle_val.intval < 150)
 		*fv_uv = 4400000;
