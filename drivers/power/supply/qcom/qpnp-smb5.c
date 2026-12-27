@@ -1624,6 +1624,7 @@ static enum power_supply_property smb5_dc_props[] = {
 	POWER_SUPPLY_PROP_REAL_TYPE,
 	POWER_SUPPLY_PROP_DC_RESET,
 	POWER_SUPPLY_PROP_AICL_DONE,
+	POWER_SUPPLY_PROP_CTM_CURRENT_MAX,
 };
 
 static int smb5_dc_get_prop(struct power_supply *psy,
@@ -1665,6 +1666,9 @@ static int smb5_dc_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_AICL_DONE:
 		val->intval = chg->dcin_aicl_done;
 		break;
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
+		val->intval = chg->dc_ctm_current_max_ua;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1697,6 +1701,26 @@ static int smb5_dc_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_DC_RESET:
 		rc = smblib_set_prop_dc_reset(chg);
 		break;
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
+		/*
+		 * Compatibility store only. hvdcp_opti CTM thread
+		 * writes idx 0x52 for DC input type (0x41 for USB)
+		 * with the cap in mA * 1000 (uA; s_cool_on_entry
+		 * disasm @0x123f8c smull x1,w20,#0x3e8, logged as
+		 * "set CTM_CURRENT_MAX to %dmA"; the done-mitigating
+		 * state writes -1 mA, csel picks 0x52 when
+		 * ctx+0x41c == 2). No dc/ctm_current_max node exists
+		 * in the stock kernel either (E22 dc keys), so there
+		 * is no stock consumer to mirror: store the raw uA
+		 * value (negative clear sentinel stored as-is)
+		 * without touching any votable or charge parameter.
+		 * Writes above 15 A are rejected as a sanity bound.
+		 */
+		if (val->intval > 15000000)
+			rc = -EINVAL;
+		else
+			chg->dc_ctm_current_max_ua = val->intval;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1710,6 +1734,7 @@ static int smb5_dc_prop_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_REGULATION:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
 		return 1;
 	default:
 		break;
