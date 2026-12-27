@@ -575,6 +575,110 @@ error:
 	return rc;
 }
 
+/*
+ * Highlight and normal DCS backlight both write register 0x51.
+ * Serialize them under panel_lock and respect the scaled backlight.
+ */
+static int dsi_panel_highlight(struct dsi_panel *panel, bool on)
+{
+	struct dsi_display_mode *mode = panel->cur_mode;
+	enum dsi_cmd_set_type type = on ? DSI_CMD_SET_HIGHLIGHT_ON :
+					 DSI_CMD_SET_HIGHLIGHT_OFF;
+	int rc;
+
+	if (!mode || !mode->priv_info || !mode->priv_info->cmd_sets[type].count)
+		return -EOPNOTSUPP;
+	rc = dsi_panel_tx_cmd_set(panel, type);
+	if (!rc)
+		panel->hbm_active = on;
+	return rc;
+}
+
+static ssize_t brightness_crtl_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct dsi_panel *panel = dev_get_drvdata(dev);
+	bool active;
+
+	mutex_lock(&panel->panel_lock);
+	active = panel->hbm_active;
+	mutex_unlock(&panel->panel_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", active);
+}
+
+static ssize_t brightness_crtl_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct dsi_panel *panel = dev_get_drvdata(dev);
+	bool on;
+	int rc = kstrtobool(buf, &on);
+
+	if (rc)
+		return rc;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized || panel->hbm_suspended ||
+	    atomic_read(&panel->esd_recovery_pending)) {
+		if (on) {
+			rc = -EBUSY;
+		} else {
+			panel->hbm_requested = false;
+			panel->hbm_active = false;
+		}
+	} else {
+		if (panel->hbm_at_max && on != panel->hbm_active)
+			rc = dsi_panel_highlight(panel, on);
+		if (!rc || !on)
+			panel->hbm_requested = on;
+	}
+	mutex_unlock(&panel->panel_lock);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(brightness_crtl);
+
+static struct attribute *hbm_attrs[] = {
+	&dev_attr_brightness_crtl.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(hbm);
+
+static void dsi_panel_register_hbm(struct dsi_panel *panel)
+{
+	struct class *cls;
+	struct device *dev;
+
+	if (strcmp(panel->type, "primary") ||
+	    (strcmp(panel->name, "rm69380 amoled wqxga cmd mode dsi edo panel") &&
+	     strcmp(panel->name, "rm692e6 amoled wqxga cmd mode dsi edo panel")))
+		return;
+
+	cls = class_create(THIS_MODULE, "ref");
+	if (IS_ERR(cls))
+		return;
+	dev = device_create_with_groups(cls, NULL, 0, panel, hbm_groups, "ref");
+	if (IS_ERR(dev)) {
+		class_destroy(cls);
+		return;
+	}
+	panel->hbm_dev = dev;
+}
+
+static void dsi_panel_suspend_hbm(struct dsi_panel *panel)
+{
+	bool esd = atomic_read(&panel->esd_recovery_pending) != 0;
+
+	panel->hbm_suspended = true;
+	if (!esd) {
+		panel->hbm_requested = false;
+		if (panel->hbm_active)
+			dsi_panel_highlight(panel, false);
+	}
+	panel->hbm_at_max = false;
+	panel->hbm_active = false;
+}
+
 static int dsi_panel_pinctrl_deinit(struct dsi_panel *panel)
 {
 	int rc = 0;
@@ -748,7 +852,18 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_DCS:
+		if (panel->hbm_requested && bl_lvl == bl->bl_max_level) {
+			rc = panel->hbm_active ? 0 : dsi_panel_highlight(panel, true);
+			if (!rc) {
+				panel->hbm_at_max = true;
+				break;
+			}
+		}
 		rc = dsi_panel_update_backlight(panel, bl_lvl);
+		if (rc >= 0) {
+			panel->hbm_active = false;
+			panel->hbm_at_max = bl_lvl == bl->bl_max_level;
+		}
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
 		break;
@@ -1830,6 +1945,8 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-post-mode-switch-on-command",
 	"qcom,mdss-dsi-qsync-on-commands",
 	"qcom,mdss-dsi-qsync-off-commands",
+	"qcom,mdss-highlight-on-command",
+	"qcom,mdss-highlight-off-command",
 };
 
 const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
@@ -1856,6 +1973,8 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-post-mode-switch-on-command-state",
 	"qcom,mdss-dsi-qsync-on-commands-state",
 	"qcom,mdss-dsi-qsync-off-commands-state",
+	"qcom,mdss-highlight-on-command-state",
+	"qcom,mdss-highlight-off-command-state",
 };
 
 static int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)
@@ -3564,6 +3683,7 @@ int dsi_panel_drv_init(struct dsi_panel *panel,
 		goto error_gpio_release;
 	}
 
+	dsi_panel_register_hbm(panel);
 	goto exit;
 
 error_gpio_release:
@@ -3584,6 +3704,14 @@ int dsi_panel_drv_deinit(struct dsi_panel *panel)
 	if (!panel) {
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
+	}
+
+	if (panel->hbm_dev) {
+		struct class *cls = panel->hbm_dev->class;
+
+		device_unregister(panel->hbm_dev);
+		class_destroy(cls);
+		panel->hbm_dev = NULL;
 	}
 
 	mutex_lock(&panel->panel_lock);
@@ -4092,6 +4220,7 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		panel->power_mode != SDE_MODE_DPMS_LP2)
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_IDLE);
+	dsi_panel_suspend_hbm(panel);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP1);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
@@ -4114,6 +4243,7 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 	if (!panel->panel_initialized)
 		goto exit;
 
+	dsi_panel_suspend_hbm(panel);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP2);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
@@ -4145,6 +4275,8 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_NORMAL);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP);
+	if (!rc)
+		panel->hbm_suspended = false;
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
@@ -4481,8 +4613,10 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_ON cmds, rc=%d\n",
 		       panel->name, rc);
-	else
+	else {
 		panel->panel_initialized = true;
+		panel->hbm_suspended = false;
+	}
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -4520,6 +4654,7 @@ int dsi_panel_pre_disable(struct dsi_panel *panel)
 
 	mutex_lock(&panel->panel_lock);
 
+	dsi_panel_suspend_hbm(panel);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_PRE_OFF);
 	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_PRE_OFF cmds, rc=%d\n",
@@ -4567,6 +4702,10 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			rc = 0;
 		}
 	}
+	panel->hbm_active = false;
+	panel->hbm_at_max = false;
+	if (!atomic_read(&panel->esd_recovery_pending))
+		panel->hbm_requested = false;
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
