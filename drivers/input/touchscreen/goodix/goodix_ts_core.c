@@ -790,6 +790,80 @@ err_out:
 	return -EINVAL;
 }
 
+static int write_mode;
+static int app_ctrl_bigpalm_status;
+
+static ssize_t goodix_ts_writemode_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+	struct goodix_ts_device *ts_dev;
+	u8 reg_buf[3] = { 0 };
+	int ret;
+
+	if (!core_data || !core_data->ts_dev || !core_data->ts_dev->hw_ops ||
+	    !core_data->ts_dev->hw_ops->read)
+		return -EINVAL;
+
+	ts_dev = core_data->ts_dev;
+	ret = ts_dev->hw_ops->read(ts_dev, 0x8040, reg_buf, sizeof(reg_buf));
+	if (ret) {
+		ts_err("writemode read 0x8040 failed: %d", ret);
+		return -EINVAL;
+	}
+
+	ts_info("read 0x8040: 0x%02x 0x%02x 0x%02x",
+		reg_buf[0], reg_buf[1], reg_buf[2]);
+	return snprintf(buf, PAGE_SIZE, "writing mode:%d\n", write_mode);
+}
+
+static ssize_t goodix_ts_writemode_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+	struct goodix_ts_device *ts_dev;
+	u8 enter_cmd[3] = { 0x16, 0x00, 0xea };
+	u8 exit_cmd[3] = { 0x17, 0x00, 0xe9 };
+	int mode;
+	int ret;
+
+	if (!core_data || !core_data->ts_dev || !core_data->ts_dev->hw_ops ||
+	    !core_data->ts_dev->hw_ops->write)
+		return -EINVAL;
+
+	if (kstrtoint(buf, 10, &mode)) {
+		ts_err("writemode parse failed");
+		return -EINVAL;
+	}
+
+	ts_dev = core_data->ts_dev;
+
+	if (mode == 1) {
+		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, enter_cmd,
+					    sizeof(enter_cmd));
+		if (ret) {
+			ts_err("enter writemode write 0x8040 fail: %d", ret);
+			return -EINVAL;
+		}
+		write_mode = 1;
+		app_ctrl_bigpalm_status = 1;
+	} else {
+		ret = ts_dev->hw_ops->write(ts_dev, 0x8040, exit_cmd,
+					    sizeof(exit_cmd));
+		if (ret) {
+			ts_err("exit writemode write 0x8040 fail: %d", ret);
+			return -EINVAL;
+		}
+		write_mode = 0;
+		app_ctrl_bigpalm_status = 0;
+	}
+	ts_info("write_mode=%d", write_mode);
+
+	return count;
+}
+
 static DEVICE_ATTR(extmod_info, S_IRUGO, goodix_ts_extmod_show, NULL);
 static DEVICE_ATTR(driver_info, S_IRUGO, goodix_ts_driver_info_show, NULL);
 static DEVICE_ATTR(chip_info, S_IRUGO, goodix_ts_chip_info_show, NULL);
@@ -800,6 +874,8 @@ static DEVICE_ATTR(irq_info, S_IRUGO | S_IWUSR | S_IWGRP,
 		   goodix_ts_irq_info_show, goodix_ts_irq_info_store);
 static DEVICE_ATTR(reg_rw, S_IRUGO | S_IWUSR | S_IWGRP,
 		   goodix_ts_reg_rw_show, goodix_ts_reg_rw_store);
+static DEVICE_ATTR(writemode, 0664,
+		   goodix_ts_writemode_show, goodix_ts_writemode_store);
 
 static struct attribute *sysfs_attrs[] = {
 	&dev_attr_extmod_info.attr,
@@ -810,6 +886,7 @@ static struct attribute *sysfs_attrs[] = {
 	&dev_attr_read_cfg.attr,
 	&dev_attr_irq_info.attr,
 	&dev_attr_reg_rw.attr,
+	&dev_attr_writemode.attr,
 	NULL,
 };
 
@@ -1899,6 +1976,25 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	mutex_unlock(&goodix_modules.mutex);
 
 	goodix_ts_irq_enable(core_data, true);
+
+	if (ts_dev && ts_dev->hw_ops && ts_dev->hw_ops->write) {
+		u8 enter_cmd[3] = { 0x16, 0x00, 0xea };
+		u8 exit_cmd[3] = { 0x17, 0x00, 0xe9 };
+
+		if (app_ctrl_bigpalm_status == 1) {
+			r = ts_dev->hw_ops->write(ts_dev, 0x8040, enter_cmd,
+						  sizeof(enter_cmd));
+			if (r)
+				ts_err("resume 1 bigpalm write 0x8040 fail: %d",
+				       r);
+		} else if (app_ctrl_bigpalm_status == 0) {
+			r = ts_dev->hw_ops->write(ts_dev, 0x8040, exit_cmd,
+						  sizeof(exit_cmd));
+			if (r)
+				ts_err("resume 0 bigpalm write 0x8040 fail: %d",
+				       r);
+		}
+	}
 
 	/*
 	 * notify resume event, inform the esd protector
