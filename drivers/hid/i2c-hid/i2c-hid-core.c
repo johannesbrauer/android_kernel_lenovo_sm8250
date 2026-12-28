@@ -40,6 +40,7 @@
 #include <linux/acpi.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/pinctrl/consumer.h>
 
 #include <linux/platform_data/i2c-hid.h>
 
@@ -215,6 +216,13 @@ static const struct i2c_hid_quirks {
 		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ I2C_VENDOR_ID_RAYDIUM, I2C_PRODUCT_ID_RAYDIUM_4B33,
 		I2C_HID_QUIRK_DELAY_AFTER_SLEEP },
+	/*
+	 * The keyboard MCU reports dock attachment over its input IRQ
+	 * even with all keyboard input devices unregistered. Runtime
+	 * suspend would put it to sleep and mask that same IRQ.
+	 */
+	{ USB_VENDOR_ID_LENOVO, LENOVO_KB_PRODUCT_ID,
+		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ USB_VENDOR_ID_LG, I2C_DEVICE_ID_LG_8001,
 		I2C_HID_QUIRK_NO_RUNTIME_PM },
 	{ USB_VENDOR_ID_ELAN, HID_ANY_ID,
@@ -1279,6 +1287,61 @@ static int i2c_hid_probe(struct i2c_client *client,
 				    ihid->pdata.supplies);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * The Lenovo stock driver selects the "mcu_pin" pinctrl state at
+	 * this exact point in probe: after regulator_bulk_enable() and
+	 * before the post-power-on delay / descriptor read. keyboard@61
+	 * and ptp@60 share the single mcu_gpio group (gpio11/14/25), so
+	 * whichever device probes first claims the pins and the second
+	 * select fails (stock logs "MCU pinctrl fail to select state" and
+	 * continues). Stock semantics: devm_pinctrl_get() and
+	 * pinctrl_lookup_state() failures are fatal, a
+	 * pinctrl_select_state() failure is only logged.
+	 *
+	 * Only devices whose DT declares an "mcu_pin" state take this
+	 * path; other i2c-hid devices (ACPI, other DT boards) have no
+	 * such state and must not be failed by it.
+	 */
+	if (client->dev.of_node) {
+		struct device_node *node = client->dev.of_node;
+		struct pinctrl *pinctrl;
+		struct pinctrl_state *state;
+		const char *pinctrl_name;
+		int count, i;
+
+		count = of_property_count_strings(node, "pinctrl-names");
+		for (i = 0; i < count; i++) {
+			if (of_property_read_string_index(node,
+						  "pinctrl-names",
+						  i, &pinctrl_name))
+				continue;
+			if (strcmp(pinctrl_name, "mcu_pin"))
+				continue;
+
+			pinctrl = devm_pinctrl_get(&client->dev);
+			if (IS_ERR_OR_NULL(pinctrl)) {
+				dev_err(&client->dev,
+					"MCU failed to get pinctrl, please check dts");
+				return IS_ERR(pinctrl) ?
+					PTR_ERR(pinctrl) : -ENODEV;
+			}
+
+			state = pinctrl_lookup_state(pinctrl, "mcu_pin");
+			if (IS_ERR_OR_NULL(state)) {
+				dev_err(&client->dev,
+					"MCU pinctrl failed to look up state");
+				return IS_ERR(state) ?
+					PTR_ERR(state) : -ENODEV;
+			}
+
+			ret = pinctrl_select_state(pinctrl, state);
+			if (ret < 0)
+				dev_err(&client->dev,
+					"MCU pinctrl fail to select state");
+			break;
+		}
+	}
 
 	if (ihid->pdata.post_power_delay_ms)
 		msleep(ihid->pdata.post_power_delay_ms);

@@ -46,6 +46,9 @@ struct step_chg_info {
 	bool			step_chg_enable;
 	bool			sw_jeita_enable;
 	bool			jeita_arb_en;
+	bool			pack_jeita;
+	bool			retry_disable;
+	int			recharge_mv;
 	bool			config_is_read;
 	bool			step_chg_cfg_valid;
 	bool			sw_jeita_cfg_valid;
@@ -742,6 +745,23 @@ static void handle_jeita_fcc_scaling(struct step_chg_info *chip)
 	}
 }
 
+/* Lenovo software JEITA gates charging on pack temperature, not health. */
+static int vote_pack_disable(struct step_chg_info *chip, bool disable)
+{
+	struct votable *chg = find_votable("CHG_DISABLE");
+	int rc;
+
+	if (!chg)
+		return -ENODEV;
+
+	rc = vote(chg, JEITA_VOTER, disable, 0);
+	/* A failed callback leaves a cached vote in pmic-voter. */
+	if (!rc && chip->retry_disable)
+		rc = rerun_election(chg);
+	chip->retry_disable = rc < 0;
+	return rc;
+}
+
 #define JEITA_SUSPEND_HYST_UV		50000
 static int handle_jeita(struct step_chg_info *chip)
 {
@@ -782,6 +802,14 @@ static int handle_jeita(struct step_chg_info *chip)
 		rc = power_supply_get_property(chip->batt_psy,
 				chip->jeita_fcc_config->param.psy_prop, &pval);
 
+	if (chip->pack_jeita) {
+		/* ZUI: 0.1 to 49.9 C inclusive. Fail closed on read error. */
+		bool stop = rc < 0 || pval.intval <= 0 || pval.intval >= 500;
+		int ret = vote_pack_disable(chip, stop);
+
+		if (ret < 0)
+			return ret;
+	}
 	if (rc < 0) {
 		pr_err("Couldn't read %s property rc=%d\n",
 				chip->jeita_fcc_config->param.prop_name, rc);
@@ -853,6 +881,18 @@ static int handle_jeita(struct step_chg_info *chip)
 set_jeita_fv:
 	vote(chip->fv_votable, JEITA_VOTER, fv_uv ? true : false, fv_uv);
 
+	if (chip->pack_jeita && fv_uv > 0) {
+		/* Use the JEITA profile, not the cycle-count FV ceiling. */
+		pval.intval = fv_uv == 4200000 ? 4100 : 4330;
+		if (pval.intval != chip->recharge_mv) {
+			rc = power_supply_set_property(chip->batt_psy,
+					POWER_SUPPLY_PROP_RECHARGE_MV, &pval);
+			chip->recharge_mv = rc < 0 ? 0 : pval.intval;
+			if (rc < 0)
+				return rc;
+		}
+	}
+
 update_time:
 	chip->jeita_last_update_time = ktime_get();
 
@@ -906,8 +946,11 @@ static void status_change_work(struct work_struct *work)
 
 	/* skip elapsed_us debounce for handling battery temperature */
 	rc = handle_jeita(chip);
-	if (rc < 0)
-		pr_err("Couldn't handle sw jeita rc = %d\n", rc);
+	if (rc < 0) {
+		pr_err_ratelimited("Couldn't handle sw jeita rc = %d\n", rc);
+		if (chip->pack_jeita)
+			schedule_delayed_work(&chip->status_change_work, 5 * HZ);
+	}
 
 	rc = handle_step_chg_config(chip);
 	if (rc < 0)
@@ -939,7 +982,9 @@ static int step_chg_notifier_call(struct notifier_block *nb,
 		return NOTIFY_OK;
 
 	if ((strcmp(psy->desc->name, "battery") == 0)
-			|| (strcmp(psy->desc->name, "usb") == 0)) {
+			|| (strcmp(psy->desc->name, "usb") == 0)
+			|| (chip->pack_jeita &&
+			    !strcmp(psy->desc->name, "bq27541-0"))) {
 		__pm_stay_awake(chip->step_chg_ws);
 		schedule_delayed_work(&chip->status_change_work, 0);
 	}
@@ -991,6 +1036,9 @@ int qcom_step_chg_init(struct device *dev,
 	chip->step_chg_enable = step_chg_enable;
 	chip->sw_jeita_enable = sw_jeita_enable;
 	chip->jeita_arb_en = jeita_arb_en;
+	chip->pack_jeita = sw_jeita_enable &&
+		of_device_is_compatible(dev->of_node, "qcom,qpnp-smb5") &&
+		of_property_read_bool(dev->of_node, "qcom,pogo_det-gpio");
 	chip->step_index = -EINVAL;
 	chip->jeita_fcc_index = -EINVAL;
 	chip->jeita_fv_index = -EINVAL;
@@ -1049,9 +1097,9 @@ void qcom_step_chg_deinit(void)
 	if (!chip)
 		return;
 
+	power_supply_unreg_notifier(&chip->nb);
 	cancel_delayed_work_sync(&chip->status_change_work);
 	cancel_delayed_work_sync(&chip->get_config_work);
-	power_supply_unreg_notifier(&chip->nb);
 	wakeup_source_unregister(chip->step_chg_ws);
 	the_chip = NULL;
 }

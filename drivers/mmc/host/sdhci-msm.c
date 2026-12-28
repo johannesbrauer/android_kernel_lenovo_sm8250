@@ -161,7 +161,7 @@
 #define CORE_FREQ_100MHZ	(100 * 1000 * 1000)
 #define TCXO_FREQ		19200000
 
-#define INVALID_TUNING_PHASE	-1
+#define INVALID_TUNING_PHASE	U8_MAX
 #define sdhci_is_valid_gpio_wakeup_int(_h) ((_h)->pdata->sdiowakeup_irq >= 0)
 #define sdhci_is_valid_gpio_testbus_trigger_int(_h) \
 	((_h)->pdata->testbus_trigger_irq >= 0)
@@ -514,6 +514,9 @@ static int msm_config_cm_dll_phase(struct sdhci_host *host, u8 phase)
 	unsigned long flags;
 	u32 config;
 	struct mmc_host *mmc = host->mmc;
+
+	if (phase >= ARRAY_SIZE(grey_coded_phase_table))
+		return -EINVAL;
 
 	pr_debug("%s: Enter %s\n", mmc_hostname(mmc), __func__);
 	spin_lock_irqsave(&host->lock, flags);
@@ -2270,6 +2273,10 @@ struct sdhci_msm_pltfm_data *sdhci_msm_populate_pdata(struct device *dev,
 	if (gpio_is_valid(pdata->status_gpio) && !(flags & OF_GPIO_ACTIVE_LOW))
 		pdata->caps2 |= MMC_CAP2_CD_ACTIVE_HIGH;
 
+	pdata->pwr_gpio = -ENOENT;
+	if (!strcmp(dev_name(dev), "8804000.sdhci"))
+		pdata->pwr_gpio = of_get_named_gpio(np, "pwr-gpios", 0);
+
 	of_property_read_u32(np, "qcom,bus-width", &bus_width);
 	if (bus_width == 8)
 		pdata->mmc_bus_width = MMC_CAP_8_BIT_DATA;
@@ -3167,6 +3174,32 @@ static void sdhci_msm_vbias_bypass_wa(struct sdhci_host *host)
 				msm_host_offset->CORE_VENDOR_SPEC);
 }
 
+/*
+ * The Lenovo SD redriver must follow BUS_ON/OFF before the regulators.
+ * Leave card detection to the MMC rescan and removal paths.
+ */
+static void sdhci_msm_set_redriver(struct sdhci_host *host, bool on)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = pltfm_host->priv;
+	struct sdhci_msm_pltfm_data *pdata = msm_host->pdata;
+	unsigned long flags;
+
+	if (!gpio_is_valid(pdata->pwr_gpio))
+		return;
+
+	if (!on && gpio_is_valid(pdata->status_gpio) &&
+	    !gpio_get_value(pdata->status_gpio)) {
+		spin_lock_irqsave(&host->lock, flags);
+		msm_host->tuning_done = false;
+		msm_host->calibration_done = false;
+		msm_host->saved_tuning_phase = INVALID_TUNING_PHASE;
+		spin_unlock_irqrestore(&host->lock, flags);
+	}
+
+	gpio_set_value(pdata->pwr_gpio, on);
+}
+
 static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 {
 	struct sdhci_host *host = (struct sdhci_host *)data;
@@ -3189,8 +3222,9 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 
 	sdhci_msm_clear_pwrctl_status(host, irq_status);
 
-	if (mmc->ops->get_cd && !mmc->ops->get_cd(mmc) &&
-		irq_status & CORE_PWRCTL_BUS_ON) {
+	if (!gpio_is_valid(msm_host->pdata->pwr_gpio) &&
+	    mmc->ops->get_cd && !mmc->ops->get_cd(mmc) &&
+	    (irq_status & CORE_PWRCTL_BUS_ON)) {
 		irq_ack = CORE_PWRCTL_BUS_FAIL;
 		sdhci_msm_writeb_relaxed(irq_ack, host,
 			msm_host_offset->CORE_PWRCTL_CTL);
@@ -3202,6 +3236,7 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 
 	/* Handle BUS ON/OFF*/
 	if (irq_status & CORE_PWRCTL_BUS_ON) {
+		sdhci_msm_set_redriver(host, true);
 		ret = sdhci_msm_setup_vreg(msm_host->pdata, true, false);
 		if (!ret) {
 			ret = sdhci_msm_setup_pins(msm_host->pdata, true);
@@ -3217,9 +3252,11 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 		io_level = REQ_IO_HIGH;
 	}
 	if (irq_status & CORE_PWRCTL_BUS_OFF) {
-		if (msm_host->pltfm_init_done)
+		if (msm_host->pltfm_init_done) {
+			sdhci_msm_set_redriver(host, false);
 			ret = sdhci_msm_setup_vreg(msm_host->pdata,
 					false, false);
+		}
 		if (!ret) {
 			ret = sdhci_msm_setup_pins(msm_host->pdata, false);
 			ret |= sdhci_msm_set_vdd_io_vol(msm_host->pdata,
@@ -3434,8 +3471,9 @@ static void sdhci_msm_check_power_status(struct sdhci_host *host, u32 req_type)
 		sdhci_msm_dump_pwr_ctrl_regs(host);
 	}
 
-	if (mmc->ops->get_cd && !mmc->ops->get_cd(mmc) &&
-			(req_type & REQ_BUS_ON)) {
+	if (!gpio_is_valid(msm_host->pdata->pwr_gpio) &&
+	    mmc->ops->get_cd && !mmc->ops->get_cd(mmc) &&
+	    (req_type & REQ_BUS_ON)) {
 		host->pwr = 0;
 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
 		if (host->ops->check_power_status)
@@ -3954,7 +3992,8 @@ static void sdhci_msm_set_clock(struct sdhci_host *host, unsigned int clock)
 
 	curr_pwrsave = !!(readl_relaxed(host->ioaddr +
 	msm_host_offset->CORE_VENDOR_SPEC) & CORE_CLK_PWRSAVE);
-	if ((clock > 400000) && !curr_pwrsave)
+	if ((clock > 400000) && !curr_pwrsave &&
+	    !gpio_is_valid(msm_host->pdata->pwr_gpio))
 		writel_relaxed(readl_relaxed(host->ioaddr +
 				msm_host_offset->CORE_VENDOR_SPEC)
 				| CORE_CLK_PWRSAVE, host->ioaddr +
@@ -5431,6 +5470,18 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		goto pltfm_free;
 	}
 
+	if (msm_host->pdata->pwr_gpio == -EPROBE_DEFER) {
+		ret = -EPROBE_DEFER;
+		goto pltfm_free;
+	}
+	if (gpio_is_valid(msm_host->pdata->pwr_gpio)) {
+		/* TLMM116 is not in the SD active/sleep pinctrl groups. */
+		ret = devm_gpio_request_one(&pdev->dev, msm_host->pdata->pwr_gpio,
+					    GPIOF_OUT_INIT_LOW, "sd-redriver");
+		if (ret)
+			goto pltfm_free;
+	}
+
 	sdhci_msm_gcc_reset(&pdev->dev, host);
 	/* Setup Clocks */
 
@@ -5701,7 +5752,8 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	msm_host->mmc->caps2 |= msm_host->pdata->caps2;
 	msm_host->mmc->caps2 |= MMC_CAP2_BOOTPART_NOACC;
 	msm_host->mmc->caps2 |= MMC_CAP2_HS400_POST_TUNING;
-	msm_host->mmc->caps2 |= MMC_CAP2_CLK_SCALE;
+	if (!gpio_is_valid(msm_host->pdata->pwr_gpio))
+		msm_host->mmc->caps2 |= MMC_CAP2_CLK_SCALE;
 	msm_host->mmc->caps2 |= MMC_CAP2_SANITIZE;
 	msm_host->mmc->caps2 |= MMC_CAP2_MAX_DISCARD_SIZE;
 	msm_host->mmc->caps2 |= MMC_CAP2_SLEEP_AWAKE;

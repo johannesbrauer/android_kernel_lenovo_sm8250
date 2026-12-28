@@ -972,6 +972,18 @@ int smblib_get_prop_from_exfg(struct smb_charger *chg,
 	return smblib_get_prop_from_bms(chg, psp, val);
 }
 
+/*
+ * Stock ZUI15 helper (@0xb5e340, called from the have_exfg branch of
+ * smb5_batt_get_prop): have_exfg is a live computation, not a stored
+ * flag: *val = (exfg_psy != NULL), return 0.
+ */
+int smblib_get_prop_have_exfg(struct smb_charger *chg,
+				union power_supply_propval *val)
+{
+	val->intval = (chg->exfg_psy != NULL);
+	return 0;
+}
+
 void smblib_scale_batt_capacity(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
@@ -1005,6 +1017,50 @@ void smblib_scale_batt_capacity(struct smb_charger *chg,
 		scaled = 100;
 
 	val->intval = scaled;
+}
+
+/*
+ * Stock ZUI15 float-voltage ladder by external-gauge cycle count
+ * (smb5_batt_get_prop VOLTAGE_MAX @0x8bdc7b0 and the battery-maintain
+ * store @0x8bdd188, both reading the cycle count via
+ * smblib_get_prop_from_exfg @0x8bde258):
+ *   cycles < 150: 4400000 uV, < 400: 4350000 uV,
+ *   < 410: 4300000 uV, otherwise: 4200000 uV.
+ *
+ * Exfg-only source, mirroring smblib_scale_batt_capacity(): never
+ * fall back to the internal BMS/FG cycle count. The FG counter is a
+ * bucket average that successfully returns 0 before profile-load
+ * recovery, which would latch the 4.4V tier at init seed time while
+ * the BQ has not bound yet (independent review round1, M1).
+ * Returns -ENODATA when no trustworthy cycle count is available
+ * (no exfg, read error, negative count); callers then keep the
+ * pre-existing FV vote/seed/incoming value unchanged, and a later
+ * VOLTAGE_MAX get refreshes the vote once exfg is readable.
+ */
+int smblib_get_fv_by_cycle_count(struct smb_charger *chg, int *fv_uv)
+{
+	union power_supply_propval cycle_val = { 0 };
+	int rc;
+
+	if (!chg->exfg_psy)
+		return -ENODATA;
+
+	rc = power_supply_get_property(chg->exfg_psy,
+				       POWER_SUPPLY_PROP_CYCLE_COUNT,
+				       &cycle_val);
+	if (rc < 0 || cycle_val.intval < 0)
+		return -ENODATA;
+
+	if (cycle_val.intval < 150)
+		*fv_uv = 4400000;
+	else if (cycle_val.intval < 400)
+		*fv_uv = 4350000;
+	else if (cycle_val.intval < 410)
+		*fv_uv = 4300000;
+	else
+		*fv_uv = 4200000;
+
+	return 0;
 }
 
 void smblib_apsd_enable(struct smb_charger *chg, bool enable)
@@ -1139,7 +1195,12 @@ static const struct apsd_result *smblib_update_usb_type(struct smb_charger *chg)
 
 	/* if PD is active, APSD is disabled so won't have a valid result */
 	if (chg->pd_active) {
-		chg->real_charger_type = POWER_SUPPLY_TYPE_USB_PD;
+		/*
+		 * Stock (ZUI15, inlined at every update_usb_type call
+		 * site): pogo dock wins over USB_PD while PD-claimed.
+		 */
+		chg->real_charger_type = is_pogo_on(chg) ?
+			POWER_SUPPLY_TYPE_POGO : POWER_SUPPLY_TYPE_USB_PD;
 	} else if (chg->qc3p5_detected) {
 		chg->real_charger_type = POWER_SUPPLY_TYPE_USB_HVDCP_3P5;
 	} else {
@@ -2299,10 +2360,19 @@ int smblib_get_prop_batt_health(struct smb_charger *chg,
 		val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
 	else if (stat & BAT_TEMP_STATUS_COLD_SOFT_BIT)
 		val->intval = POWER_SUPPLY_HEALTH_COOL;
-	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT)
+	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT) {
+		/* Ignore spurious BATIF Warm only in the normal BQ band.
+		 * The IRQ arbiter reads this helper, not battery/health.
+		 */
 		val->intval = POWER_SUPPLY_HEALTH_WARM;
-	else
+		if (chg->sw_jeita_enabled && chg->exfg_psy &&
+		    !smblib_get_prop_from_exfg(chg, POWER_SUPPLY_PROP_TEMP,
+					       &pval) &&
+		    pval.intval > 150 && pval.intval <= 450)
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+	} else {
 		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+	}
 
 done:
 	return rc;
@@ -2410,6 +2480,12 @@ int smblib_get_batt_current_now(struct smb_charger *chg,
 					union power_supply_propval *val)
 {
 	int rc;
+
+	/* The pack gauge already reports positive charging current. */
+	if (chg->exfg_psy &&
+	    !power_supply_get_property(chg->exfg_psy,
+				       POWER_SUPPLY_PROP_CURRENT_NOW, val))
+		return 0;
 
 	rc = smblib_get_prop_from_bms(chg,
 			POWER_SUPPLY_PROP_CURRENT_NOW, val);
@@ -2524,6 +2600,64 @@ int smblib_set_prop_rechg_soc_thresh(struct smb_charger *chg,
 	return rc;
 }
 
+/*
+ * Stock ZUI15 RECHARGE_MV set path (smb5_batt_set_prop @0xb5ce78):
+ * program CHGR_CFG2 VBAT-based recharge, the ADC VBAT threshold
+ * (VBAT_TO_VRAW_ADC, byte-swapped, as in smb5_configure_recharging)
+ * and the sample count, then re-select VBAT-based mode. The caller
+ * (batt set_prop) stores auto_recharge_vbat_mv unconditionally,
+ * matching stock, which stores the field on every path past the
+ * register writes (@0xb5d0dc), including write failures.
+ */
+int smblib_set_prop_rechg_vbat_thresh(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	int rc;
+	u32 temp;
+
+	rc = smblib_masked_write(chg, CHGR_CFG2_REG, RECHG_MASK,
+				val->intval ? VBAT_BASED_RECHG_BIT : 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_CFG2_REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	if (!val->intval)
+		return 0;
+
+	/* program the auto-recharge VBAT threshold */
+	temp = VBAT_TO_VRAW_ADC(val->intval);
+	temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
+	rc = smblib_batch_write(chg,
+		CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG, (u8 *)&temp, 2);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to ADC_RECHARGE_THRESHOLD REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	/* Program the sample count for VBAT based recharge to 3 */
+	rc = smblib_masked_write(chg, CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
+				NO_OF_SAMPLE_FOR_RCHG,
+				2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_NO_SAMPLE_FOR_TERM_RCHG_CFG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	rc = smblib_masked_write(chg, CHGR_CFG2_REG, RECHG_MASK,
+					VBAT_BASED_RECHG_BIT);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_CFG2_REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	return 0;
+}
+
 int smblib_run_aicl(struct smb_charger *chg, int type)
 {
 	int rc;
@@ -2539,6 +2673,10 @@ int smblib_run_aicl(struct smb_charger *chg, int type)
 	/* USB is suspended so skip re-running AICL */
 	if (stat & USBIN_SUSPEND_STS_BIT)
 		return rc;
+
+	/* Stock (ZUI15 @0xb5efd0): never re-run AICL on the pogo input. */
+	if (is_pogo_on(chg))
+		return 0;
 
 	smblib_dbg(chg, PR_MISC, "re-running AICL\n");
 
@@ -4984,6 +5122,12 @@ int smblib_get_charge_current(struct smb_charger *chg,
 	bool non_compliant;
 	u8 stat;
 
+	/* Stock (ZUI15 @0xb64260): pogo input reports 2A, before PD. */
+	if (is_pogo_on(chg)) {
+		*total_current_ua = 2000000;
+		return 0;
+	}
+
 	if (chg->pd_active) {
 		*total_current_ua =
 			get_client_vote_locked(chg->usb_icl_votable, PD_VOTER);
@@ -5822,6 +5966,15 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	int typec_mode;
 	int rp_ua;
 
+	/*
+	 * Stock (ZUI15 @0xb63ee0): pogo-typed input caps SW_ICL at 2A
+	 * ahead of the PD guard below.
+	 */
+	if (chg->real_charger_type == POWER_SUPPLY_TYPE_POGO) {
+		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 2000000);
+		return;
+	}
+
 	/* while PD is active it should have complete ICL control */
 	if (chg->pd_active)
 		return;
@@ -5872,11 +6025,12 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 		break;
 	case POWER_SUPPLY_TYPE_USB_FLOAT:
 		/*
-		 * limit ICL to 100mA, the USB driver will enumerate to check
-		 * if this is a SDP and appropriately set the current
+		 * Stock (ZUI15 @0xb64050): FLOAT votes 500mA, or 2A
+		 * when the pogo dock is present; upstream's 100mA
+		 * enumeration cap does not apply on this path.
 		 */
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-					SDP_100_MA);
+					is_pogo_on(chg) ? 2000000 : 500000);
 		break;
 	case POWER_SUPPLY_TYPE_UNKNOWN:
 	default:
@@ -5923,7 +6077,7 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 	u8 stat;
 
 	/* PD session is ongoing, ignore BC1.2 and QC detection */
-	if (chg->pd_active)
+	if (is_pogo_on(chg) || chg->pd_active)
 		return IRQ_HANDLED;
 
 	rc = smblib_read(chg, APSD_STATUS_REG, &stat);
@@ -6849,6 +7003,69 @@ irqreturn_t dcin_uv_irq_handler(int irq, void *data)
 	dcin_icl_decrement(chg);
 
 	mutex_unlock(&chg->dcin_aicl_lock);
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * Stock Lenovo is_pogo_on() (ZUI15 @0xb5d4c8) reads three GPIO numbers
+ * kept in file-scope globals by stock smb5_parse_dt. This tree already
+ * keeps boost_en as a struct field, so the port keeps all three GPIOs
+ * in struct smb_charger and takes chg as a parameter; the read logic
+ * is identical to stock:
+ *   pogo_det raw != 0     -> 0 (dock not present)
+ *   typec_det raw != 0    -> 1
+ *   otherwise             -> boost_en raw != 0
+ * GPIO reads use gpio_get_value(), whose expansion
+ * (gpiod_get_raw_value(gpio_to_desc(n))) matches the two BLs at each
+ * stock read site. Missing GPIOs (-EINVAL after parse) read as 0
+ * instead of polling GPIO 0 as stock would with its zero-initialised
+ * globals; on the shipped DT all three properties are present.
+ */
+bool is_pogo_on(struct smb_charger *chg)
+{
+	if (chg->pogo_det_gpio < 0)
+		return false;
+
+	if (gpio_get_value(chg->pogo_det_gpio))
+		return false;
+
+	if (chg->typec_det_gpio >= 0 && gpio_get_value(chg->typec_det_gpio))
+		return true;
+
+	if (chg->boost_en_gpio >= 0 && gpio_get_value(chg->boost_en_gpio))
+		return true;
+
+	return false;
+}
+
+/*
+ * Stock pogo_irq_handler() (ZUI15 @0xb645c8) is the threaded handler
+ * for both the pogo_det and typec_det GPIO interrupts (both edges,
+ * IRQF_ONESHOT) and is also called synthetically at the end of stock
+ * smb5_determine_initial_status. Its dev_id is the smb_charger
+ * itself (unlike the smb_irq_data handlers), kept here. On
+ * is_pogo_on() it caps ICL at 2A via SW_ICL_MAX_VOTER and clears the
+ * PD/USB_PSY/DCP/SW_QC3/CTM/HVDCP2 ICL voters; stock discards the
+ * vote() return values.
+ */
+irqreturn_t pogo_irq_handler(int irq, void *data)
+{
+	struct smb_charger *chg = data;
+
+	if (!is_pogo_on(chg))
+		return IRQ_HANDLED;
+
+	/* Stock (@0xb645fc) tags the input POGO before voting. */
+	chg->real_charger_type = POWER_SUPPLY_TYPE_POGO;
+
+	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 2000000);
+	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+	vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+	vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
+	vote(chg->usb_icl_votable, SW_QC3_VOTER, false, 0);
+	vote(chg->usb_icl_votable, CTM_VOTER, false, 0);
+	vote(chg->usb_icl_votable, HVDCP2_ICL_VOTER, false, 0);
 
 	return IRQ_HANDLED;
 }
@@ -8209,6 +8426,9 @@ int smblib_init(struct smb_charger *chg)
 					smblib_pr_lock_clear_work);
 	timer_setup(&chg->apsd_timer, apsd_timer_cb, 0);
 
+	/* Stock smblib init seeds debug_temp to 250 (ZUI15 @0xb5d8f08). */
+	chg->debug_temp = 250;
+
 	INIT_DELAYED_WORK(&chg->role_reversal_check,
 					smblib_typec_role_check_work);
 
@@ -8388,8 +8608,8 @@ int smblib_deinit(struct smb_charger *chg)
 			power_supply_put(chg->exfg_psy);
 			chg->exfg_psy = NULL;
 		}
-		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();
+		smblib_destroy_votables(chg);
 		qcom_batt_deinit();
 		break;
 	case PARALLEL_SLAVE:

@@ -43,7 +43,7 @@ module_param_named(nom_cap_override_mah, fg_nom_cap_override_mah, int, 0644);
 
 /*
  * The generic DT profile reads the battery NTC about 21C too high on this
- * hardware (the stock kernel applies the same correction). Units are
+ * hardware. Retain the existing fallback calibration. Units are
  * deci-degrees Celsius.
  */
 #define FG_BATT_TEMP_OFFSET_DECI	210
@@ -854,7 +854,7 @@ static int fg_gen4_get_battery_temp(struct fg_dev *fg, int *val)
 	 */
 	*val = sign_extend32(buf, 9) * 100 / 40;
 
-	/* Match the OEM calibration applied by the stock 4.19.157 kernel. */
+	/* Internal gauge only. Never apply this offset to the BQ. */
 	if (fg->profile_available)
 		*val -= FG_BATT_TEMP_OFFSET_DECI;
 
@@ -4667,9 +4667,19 @@ static int fg_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		rc = fg_get_sram_prop(fg, FG_SRAM_IBAT_FLT, &pval->intval);
 		break;
-	case POWER_SUPPLY_PROP_TEMP:
-		rc = fg_gen4_get_battery_temp(fg, &pval->intval);
+	case POWER_SUPPLY_PROP_TEMP: {
+		struct power_supply *bq = power_supply_get_by_name("bq27541-0");
+
+		/* ZUI bms/TEMP prioritizes the pack gauge over FG SRAM. */
+		rc = -ENODEV;
+		if (bq) {
+			rc = power_supply_get_property(bq, psp, pval);
+			power_supply_put(bq);
+		}
+		if (rc < 0)
+			rc = fg_gen4_get_battery_temp(fg, &pval->intval);
 		break;
+	}
 	case POWER_SUPPLY_PROP_RESISTANCE:
 		rc = fg_get_battery_resistance(fg, &pval->intval);
 		break;

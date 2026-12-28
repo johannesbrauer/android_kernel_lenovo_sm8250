@@ -712,6 +712,17 @@ static int smb5_parse_dt_currents(struct smb5 *chip, struct device_node *node)
 		}
 	}
 
+	/*
+	 * Lenovo dock GPIOs. Stock smb5_parse_dt parses qcom,boost_en,
+	 * qcom,typec_det-gpio and qcom,pogo_det-gpio with
+	 * of_get_named_gpio_flags() into globals and fails probe when
+	 * any is missing; this tree's boost_en handling above already
+	 * diverges (struct field, missing = skip), so keep the same
+	 * non-fatal behaviour here for DTs without the properties.
+	 */
+	chg->pogo_det_gpio = of_get_named_gpio(node, "qcom,pogo_det-gpio", 0);
+	chg->typec_det_gpio = of_get_named_gpio(node, "qcom,typec_det-gpio", 0);
+
 	rc = of_property_read_u32(node, "qcom,chg-term-src",
 			&chip->dt.term_current_src);
 	if (rc < 0)
@@ -757,6 +768,7 @@ static int smb5_parse_dt_voltages(struct smb5 *chip, struct device_node *node)
 		pr_err("qcom,auto-recharge-vbat-mv is incorrect\n");
 		return -EINVAL;
 	}
+	chip->chg.auto_recharge_vbat_mv = chip->dt.auto_recharge_vbat_mv;
 
 	return 0;
 }
@@ -905,6 +917,7 @@ static enum power_supply_property smb5_usb_props[] = {
 	POWER_SUPPLY_PROP_APSD_TIMEOUT,
 	POWER_SUPPLY_PROP_CHARGER_STATUS,
 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_SETTLED,
+	POWER_SUPPLY_PROP_POWER_NOW,
 };
 
 static int smb5_usb_get_prop(struct power_supply *psy,
@@ -1073,6 +1086,9 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 				val->intval = (buff[1] << 8 | buff[0]) * 1038;
 		}
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		val->intval = chg->usb_power_now_mw;
+		break;
 	default:
 		pr_err("get prop %d is not supported in usb\n", psp);
 		rc = -EINVAL;
@@ -1167,6 +1183,24 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		chg->apsd_ext_timeout = false;
 		smblib_rerun_apsd(chg);
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		/*
+		 * hvdcp_opti QC3.5 auth-success rating store (table
+		 * idx 0x4c): the binary writes power_limit_w * 1000
+		 * (mW; 18/27/40 W classes, s_qc3p5_auth_on_entry
+		 * disasm @0x136458 mul w1,w20,#0x3e8, logged as
+		 * "Failed to set power rating"). Stock kernel
+		 * existence of this node is unverified (E22 usb keys
+		 * not captured), so this is a store-only property:
+		 * keep the raw written mW value, readable back, with
+		 * negative/over-range writes rejected. No stock
+		 * consumer is known; nothing else consumes it here.
+		 */
+		if (val->intval < 0 || val->intval > 100000)
+			rc = -EINVAL;
+		else
+			chg->usb_power_now_mw = val->intval;
+		break;
 	default:
 		pr_err("set prop %d is not supported\n", psp);
 		rc = -EINVAL;
@@ -1186,6 +1220,7 @@ static int smb5_usb_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_LIMIT:
 	case POWER_SUPPLY_PROP_ADAPTER_CC_MODE:
 	case POWER_SUPPLY_PROP_APSD_RERUN:
+	case POWER_SUPPLY_PROP_POWER_NOW:
 		return 1;
 	default:
 		break;
@@ -1589,6 +1624,7 @@ static enum power_supply_property smb5_dc_props[] = {
 	POWER_SUPPLY_PROP_REAL_TYPE,
 	POWER_SUPPLY_PROP_DC_RESET,
 	POWER_SUPPLY_PROP_AICL_DONE,
+	POWER_SUPPLY_PROP_CTM_CURRENT_MAX,
 };
 
 static int smb5_dc_get_prop(struct power_supply *psy,
@@ -1630,6 +1666,9 @@ static int smb5_dc_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_AICL_DONE:
 		val->intval = chg->dcin_aicl_done;
 		break;
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
+		val->intval = chg->dc_ctm_current_max_ua;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1662,6 +1701,26 @@ static int smb5_dc_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_DC_RESET:
 		rc = smblib_set_prop_dc_reset(chg);
 		break;
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
+		/*
+		 * Compatibility store only. hvdcp_opti CTM thread
+		 * writes idx 0x52 for DC input type (0x41 for USB)
+		 * with the cap in mA * 1000 (uA; s_cool_on_entry
+		 * disasm @0x123f8c smull x1,w20,#0x3e8, logged as
+		 * "set CTM_CURRENT_MAX to %dmA"; the done-mitigating
+		 * state writes -1 mA, csel picks 0x52 when
+		 * ctx+0x41c == 2). No dc/ctm_current_max node exists
+		 * in the stock kernel either (E22 dc keys), so there
+		 * is no stock consumer to mirror: store the raw uA
+		 * value (negative clear sentinel stored as-is)
+		 * without touching any votable or charge parameter.
+		 * Writes above 15 A are rejected as a sanity bound.
+		 */
+		if (val->intval > 15000000)
+			rc = -EINVAL;
+		else
+			chg->dc_ctm_current_max_ua = val->intval;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1675,6 +1734,7 @@ static int smb5_dc_prop_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_REGULATION:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CTM_CURRENT_MAX:
 		return 1;
 	default:
 		break;
@@ -1706,6 +1766,67 @@ static int smb5_init_dc_psy(struct smb5 *chip)
 	if (IS_ERR(chg->dc_psy)) {
 		pr_err("Couldn't register USB power supply\n");
 		return PTR_ERR(chg->dc_psy);
+	}
+
+	return 0;
+}
+
+/*************************
+ * POGO PSY REGISTRATION *
+ *************************/
+
+/*
+ * Stock pogo psy (ZUI15 pogo_psy_desc @0x199fd60): single ONLINE
+ * property (smb5_pogo_props = {4}); smb5_pogo_get_prop (@0xb5c060)
+ * returns -EINVAL for any other property and ONLINE =
+ * (pogo_det raw == 0). The desc type word (+8) reads 3 (MAINS),
+ * cross-checked against the batt/usb/main descs (1/9/19) in the
+ * same Image; POGO (24) is the real_charger_type value, not the
+ * psy type.
+ */
+static enum power_supply_property smb5_pogo_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+};
+
+static int smb5_pogo_get_prop(struct power_supply *psy,
+		enum power_supply_property psp,
+		union power_supply_propval *val)
+{
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = (chg->pogo_det_gpio >= 0 &&
+				!gpio_get_value(chg->pogo_det_gpio));
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static const struct power_supply_desc pogo_psy_desc = {
+	.name = "pogo",
+	.type = POWER_SUPPLY_TYPE_MAINS,
+	.properties = smb5_pogo_props,
+	.num_properties = ARRAY_SIZE(smb5_pogo_props),
+	.get_property = smb5_pogo_get_prop,
+};
+
+static int smb5_init_pogo_psy(struct smb5 *chip)
+{
+	struct power_supply_config pogo_cfg = {};
+	struct smb_charger *chg = &chip->chg;
+
+	pogo_cfg.drv_data = chg;
+	pogo_cfg.of_node = chg->dev->of_node;
+	chg->pogo_psy = devm_power_supply_register(chg->dev,
+						  &pogo_psy_desc,
+						  &pogo_cfg);
+	if (IS_ERR(chg->pogo_psy)) {
+		pr_err("Couldn't register pogo power supply\n");
+		return PTR_ERR(chg->pogo_psy);
 	}
 
 	return 0;
@@ -1747,11 +1868,16 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_RECHARGE_SOC,
+	POWER_SUPPLY_PROP_RECHARGE_MV,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_FORCE_RECHARGE,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_CHARGING_ENABLED,
+	POWER_SUPPLY_PROP_HAVE_EXFG,
+	POWER_SUPPLY_PROP_DEBUG_TEMP,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -1777,9 +1903,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		if (!rc && val->intval == POWER_SUPPLY_HEALTH_OVERHEAT) {
 			union power_supply_propval temp;
 
-			if (!smblib_get_prop_from_bms(chg,
+			if (chg->exfg_psy && !smblib_get_prop_from_exfg(chg,
 					POWER_SUPPLY_PROP_TEMP, &temp) &&
-					temp.intval < 450)
+					temp.intval > 0 && temp.intval < 450)
 				val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		}
 		break;
@@ -1825,9 +1951,30 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = get_client_vote(chg->fv_votable,
 					      QNOVO_VOTER);
-		if (val->intval < 0)
-			val->intval = get_client_vote(chg->fv_votable,
-						      BATT_PROFILE_VOTER);
+		if (val->intval < 0) {
+			int fv_uv;
+
+			/*
+			 * Stock returns the cycle-count ladder here
+			 * (@0x8bdc7b0). Refresh the BATT_PROFILE vote
+			 * as well: stock's FG issues a VOLTAGE_MAX
+			 * set that latches the ladder, this tree's FG
+			 * never does, so without this the ladder would
+			 * only be reported, never programmed. The
+			 * voter ignores identical votes, so repeated
+			 * reads do not rewrite the register.
+			 */
+			if (!smblib_get_fv_by_cycle_count(chg, &fv_uv)) {
+				chg->batt_profile_fv_uv = fv_uv;
+				vote(chg->fv_votable, BATT_PROFILE_VOTER,
+				     true, fv_uv);
+				val->intval = fv_uv;
+			} else {
+				val->intval = get_client_vote(
+						chg->fv_votable,
+						BATT_PROFILE_VOTER);
+			}
+		}
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		val->intval = get_client_vote_locked(chg->fv_votable,
@@ -1854,7 +2001,7 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		if (chg->typec_mode == POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY)
 			val->intval = DEBUG_ACCESSORY_TEMP_DECIDEGC;
 		else
-			rc = smblib_get_prop_from_bms(chg,
+			rc = smblib_get_prop_from_exfg(chg,
 						POWER_SUPPLY_PROP_TEMP, val);
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
@@ -1891,6 +2038,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_RECHARGE_SOC:
 		val->intval = chg->auto_recharge_soc;
 		break;
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
+		val->intval = chg->auto_recharge_vbat_mv;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_QNOVO_ENABLE:
 		val->intval = 0;
 		if (!chg->qnovo_disable_votable)
@@ -1914,11 +2064,41 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 				POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, val);
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
-		rc = smblib_get_prop_from_bms(chg,
+		/* ZUI lets Android estimate from charge steps if TTF is unknown. */
+		rc = smblib_get_prop_from_exfg(chg,
 				POWER_SUPPLY_PROP_TIME_TO_FULL_NOW, val);
+		if (rc < 0 || val->intval <= 0) {
+			val->intval = -1;
+			rc = 0;
+		}
 		break;
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		val->intval = chg->fcc_stepper_enable;
+		break;
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		/* Stock forwards to the external gauge (ZUI15 @0xb5c908). */
+		rc = smblib_get_prop_from_exfg(chg,
+				POWER_SUPPLY_PROP_CAPACITY_LEVEL, val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+		/*
+		 * Stock (ZUI15 @0xb5c9ac): 1 unless CHG_DISABLE votes
+		 * charging off; get_effective_result() is -EINVAL with
+		 * no votes, which stock treats as enabled (result < 1).
+		 */
+		val->intval =
+			get_effective_result(chg->chg_disable_votable) < 1;
+		break;
+	case POWER_SUPPLY_PROP_HAVE_EXFG:
+		rc = smblib_get_prop_have_exfg(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+		/*
+		 * Stock returns the seeded field (@0xb5c98c). Its
+		 * debug-switch side call (@0xb5d0a60 on exfg_psy) is
+		 * not reproduced: semantics unconfirmed, debug-only.
+		 */
+		val->intval = chg->debug_temp;
 		break;
 	default:
 		pr_err("batt power supply prop %d not supported\n", psp);
@@ -1956,10 +2136,22 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
 		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		chg->batt_profile_fv_uv = val->intval;
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX: {
+		int fv_uv;
+
+		/*
+		 * Stock latches the cycle-count ladder instead of the
+		 * incoming value (@0x8bdcfe0 votes the cached ladder
+		 * FV; the incoming profile value is only logged).
+		 * Keep the incoming-value behaviour only when no
+		 * cycle count can be read.
+		 */
+		if (smblib_get_fv_by_cycle_count(chg, &fv_uv) < 0)
+			fv_uv = val->intval;
+		chg->batt_profile_fv_uv = fv_uv;
+		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, fv_uv);
 		break;
+	}
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		if (val->intval == -EINVAL) {
 			vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
@@ -2027,6 +2219,19 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		chg->fcc_stepper_enable = val->intval;
 		break;
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+		/* Stock (ZUI15 @0xb5d01c): 0 disables charging (USER vote). */
+		vote(chg->chg_disable_votable, USER_VOTER,
+				!val->intval, 0);
+		break;
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+		chg->debug_temp = val->intval;
+		break;
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
+		rc = smblib_set_prop_rechg_vbat_thresh(chg, val);
+		/* Stock stores the field on every path (@0xb5d0dc). */
+		chg->auto_recharge_vbat_mv = val->intval;
+		break;
 	default:
 		rc = -EINVAL;
 	}
@@ -2048,6 +2253,9 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMITED:
 	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_DIE_HEALTH:
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
 		return 1;
 	default:
 		break;
@@ -2066,6 +2274,40 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable = smb5_batt_prop_is_writeable,
 };
 
+/*
+ * Stock pps_charge (ZUI15 show_pps_charge @0xb5d2c8) is a manual
+ * device attribute on the battery psy device, not a
+ * POWER_SUPPLY_PROP_*: it appears under battery/ in sysfs but not
+ * in the psy uevent. Value: 2 when real_charger_type is USB_FLOAT,
+ * else 1 when PD is in PPS mode (pd_active == PD_PPS_ACTIVE),
+ * else 0; the computed value is cached back to the charger.
+ * store_pps_charge (@0xb5d340) ignores the input and returns count.
+ */
+static ssize_t pps_charge_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	int val;
+
+	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT)
+		val = 2;
+	else
+		val = (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE);
+	chg->pps_charge = val;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+
+static ssize_t pps_charge_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	return count;
+}
+
+static DEVICE_ATTR(pps_charge, 0644, pps_charge_show, pps_charge_store);
+
 static int smb5_init_batt_psy(struct smb5 *chip)
 {
 	struct power_supply_config batt_cfg = {};
@@ -2080,6 +2322,13 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 	if (IS_ERR(chg->batt_psy)) {
 		pr_err("Couldn't register battery power supply\n");
 		return PTR_ERR(chg->batt_psy);
+	}
+
+	/* Stock creates pps_charge on the batt psy device here (@0xb5ab8c). */
+	rc = device_create_file(&chg->batt_psy->dev, &dev_attr_pps_charge);
+	if (rc < 0) {
+		pr_err("Couldn't create pps_charge sysfs rc=%d\n", rc);
+		return rc;
 	}
 
 	return rc;
@@ -2818,6 +3067,13 @@ static int smb5_init_hw(struct smb5 *chip)
 	vote(chg->fcc_votable,
 		BATT_PROFILE_VOTER, chg->batt_profile_fcc_ua > 0,
 		chg->batt_profile_fcc_ua);
+	{
+		int fv_uv;
+
+		/* Seed with the stock cycle-count ladder when readable. */
+		if (!smblib_get_fv_by_cycle_count(chg, &fv_uv))
+			chg->batt_profile_fv_uv = fv_uv;
+	}
 	vote(chg->fv_votable,
 		BATT_PROFILE_VOTER, chg->batt_profile_fv_uv > 0,
 		chg->batt_profile_fv_uv);
@@ -3056,6 +3312,8 @@ static int smb5_determine_initial_status(struct smb5 *chip)
 	wdog_bark_irq_handler(0, &irq_data);
 	typec_or_rid_detection_change_irq_handler(0, &irq_data);
 	wdog_snarl_irq_handler(0, &irq_data);
+	/* stock runs the pogo handler synthetically last here, too */
+	pogo_irq_handler(0, chg);
 
 	return 0;
 }
@@ -3423,6 +3681,52 @@ static void smb5_free_interrupts(struct smb_charger *chg)
 	}
 }
 
+/*
+ * Stock smb5_probe registers threaded handlers for the pogo_det and
+ * typec_det GPIO interrupts right after the regmap interrupts
+ * (ZUI15 @0xb5ae68/@0xb5b2cc): gpio_to_irq() on the parsed GPIO
+ * numbers, NULL primary handler, pogo_irq_handler as thread_fn for
+ * both, IRQF_TRIGGER_RISING|IRQF_TRIGGER_FALLING|IRQF_ONESHOT
+ * (0x2003), names "pogo_irq"/"typec_irq", dev_id = charger. A
+ * request failure is fatal to probe on stock ("Failed to request
+ * irq_pogo %d" / "Failed to request irq_typec: %d", then cleanup and
+ * return rc); keep that here. devm_request_threaded_irq() replaces
+ * the stock request_threaded_irq() + saved-irq-number fields, so
+ * remove/unwind need no explicit free.
+ */
+static int smb5_request_gpio_interrupts(struct smb_charger *chg)
+{
+	int irq, rc;
+
+	if (chg->pogo_det_gpio >= 0) {
+		irq = gpio_to_irq(chg->pogo_det_gpio);
+		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
+				pogo_irq_handler,
+				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+				IRQF_ONESHOT,
+				"pogo_irq", chg);
+		if (rc < 0) {
+			pr_err("Failed to request irq_pogo %d\n", rc);
+			return rc;
+		}
+	}
+
+	if (chg->typec_det_gpio >= 0) {
+		irq = gpio_to_irq(chg->typec_det_gpio);
+		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
+				pogo_irq_handler,
+				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+				IRQF_ONESHOT,
+				"typec_irq", chg);
+		if (rc < 0) {
+			pr_err("Failed to request irq_typec: %d\n", rc);
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
 static void smb5_disable_interrupts(struct smb_charger *chg)
 {
 	int i;
@@ -3726,6 +4030,13 @@ static int smb5_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 
+	/* Stock registers pogo between usb and usb_main (ZUI15 @0xb5aab0). */
+	rc = smb5_init_pogo_psy(chip);
+	if (rc < 0) {
+		pr_err("Couldn't initialize pogo psy rc=%d\n", rc);
+		goto cleanup;
+	}
+
 	rc = smb5_init_usb_main_psy(chip);
 	if (rc < 0) {
 		pr_err("Couldn't initialize usb main psy rc=%d\n", rc);
@@ -3760,6 +4071,12 @@ static int smb5_probe(struct platform_device *pdev)
 	rc = smb5_request_interrupts(chip);
 	if (rc < 0) {
 		pr_err("Couldn't request interrupts rc=%d\n", rc);
+		goto cleanup;
+	}
+
+	rc = smb5_request_gpio_interrupts(chg);
+	if (rc < 0) {
+		pr_err("Couldn't request gpio interrupts rc=%d\n", rc);
 		goto cleanup;
 	}
 

@@ -409,6 +409,7 @@ struct smb_charger {
 	struct power_supply		*usb_port_psy;
 	struct power_supply		*wls_psy;
 	struct power_supply		*cp_psy;
+	struct power_supply		*pogo_psy;
 	enum power_supply_type		real_charger_type;
 
 	/* notifiers */
@@ -420,6 +421,9 @@ struct smb_charger {
 	/* CC Mode */
 	int	adapter_cc_mode;
 	int	thermal_overheat;
+
+	/* hvdcp_opti QC3.5 auth rating store (usb/power_now, mW) */
+	int	usb_power_now_mw;
 
 	/* regulators */
 	struct smb_regulator	*vbus_vreg;
@@ -523,6 +527,8 @@ struct smb_charger {
 	int			default_icl_ua;
 	int			otg_cl_ua;
 	int			boost_en_gpio;
+	int			pogo_det_gpio;
+	int			typec_det_gpio;
 	bool			uusb_apsd_rerun_done;
 	bool			typec_present;
 	int			fake_input_current_limited;
@@ -537,6 +543,9 @@ struct smb_charger {
 	bool			hvdcp_disable;
 	int			hw_max_icl_ua;
 	int			auto_recharge_soc;
+	int			auto_recharge_vbat_mv;
+	int			debug_temp;
+	int			pps_charge;
 	enum sink_src_mode	sink_src_mode;
 	enum power_supply_typec_power_role power_role;
 	enum jeita_cfg_stat	jeita_configured;
@@ -579,6 +588,9 @@ struct smb_charger {
 	int			init_thermal_ua;
 	u32			comp_clamp_level;
 	int			wls_icl_ua;
+
+	/* hvdcp_opti CTM DC-type store (dc/ctm_current_max, uA) */
+	int			dc_ctm_current_max_ua;
 	int			cutoff_count;
 	bool			dcin_aicl_done;
 	bool			hvdcp3_standalone_config;
@@ -670,6 +682,8 @@ irqreturn_t typec_state_change_irq_handler(int irq, void *data);
 irqreturn_t typec_attach_detach_irq_handler(int irq, void *data);
 irqreturn_t dcin_uv_irq_handler(int irq, void *data);
 irqreturn_t dc_plugin_irq_handler(int irq, void *data);
+irqreturn_t pogo_irq_handler(int irq, void *data);
+bool is_pogo_on(struct smb_charger *chg);
 irqreturn_t high_duty_cycle_irq_handler(int irq, void *data);
 irqreturn_t switcher_power_ok_irq_handler(int irq, void *data);
 irqreturn_t wdog_snarl_irq_handler(int irq, void *data);
@@ -802,6 +816,10 @@ int smblib_set_prop_ship_mode(struct smb_charger *chg,
 				const union power_supply_propval *val);
 int smblib_set_prop_rechg_soc_thresh(struct smb_charger *chg,
 				const union power_supply_propval *val);
+int smblib_set_prop_rechg_vbat_thresh(struct smb_charger *chg,
+				const union power_supply_propval *val);
+int smblib_get_prop_have_exfg(struct smb_charger *chg,
+				union power_supply_propval *val);
 void smblib_suspend_on_debug_battery(struct smb_charger *chg);
 int smblib_rerun_apsd_if_required(struct smb_charger *chg);
 void smblib_rerun_apsd(struct smb_charger *chg);
@@ -828,6 +846,7 @@ int smblib_get_prop_from_exfg(struct smb_charger *chg,
 				union power_supply_propval *val);
 void smblib_scale_batt_capacity(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_get_fv_by_cycle_count(struct smb_charger *chg, int *fv_uv);
 int smblib_get_iio_channel(struct smb_charger *chg, const char *propname,
 					struct iio_channel **chan);
 int smblib_read_iio_channel(struct smb_charger *chg, struct iio_channel *chan,

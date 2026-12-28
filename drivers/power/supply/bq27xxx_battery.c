@@ -628,6 +628,7 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_POWER_AVG,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_CURRENT_AVG, /* Last, only exposed on Lenovo packs */
 };
 #define bq27542_props bq27541_props
 #define bq27546_props bq27541_props
@@ -764,6 +765,7 @@ static struct bq27xxx_dm_reg bq27621_dm_regs[] = {
 #define BQ27XXX_O_UTOT  0x00000004 /* has OT overtemperature flag */
 #define BQ27XXX_O_CFGUP	0x00000008
 #define BQ27XXX_O_RAM	0x00000010
+#define BQ27XXX_O_LENOVO_CURRENT	0x00000020
 
 #define BQ27XXX_DATA(ref, key, opt) {		\
 	.opts = (opt),				\
@@ -1619,16 +1621,23 @@ static void bq27xxx_battery_poll(struct work_struct *work)
 	bq27xxx_battery_update(di);
 }
 
-/*
- * Return the battery average current in µA
- * Note that current can be negative signed as well
- * Or 0 if something fails.
- */
+/* ZUI reads signed mA at 0x72 for CURRENT_NOW and 0x14 for CURRENT_AVG. */
+#define BQ27541_LENOVO_CURRENT 0x72
 static int bq27xxx_battery_current(struct bq27xxx_device_info *di,
+				   enum power_supply_property psp,
 				   union power_supply_propval *val)
 {
 	int curr;
 	int flags;
+
+	if (psp == POWER_SUPPLY_PROP_CURRENT_NOW &&
+	    (di->opts & BQ27XXX_O_LENOVO_CURRENT)) {
+		curr = di->bus.read(di, BQ27541_LENOVO_CURRENT, false);
+		if (curr >= 0) {
+			val->intval = (s16)curr * 1000;
+			return 0;
+		}
+	}
 
 	curr = bq27xxx_read(di, BQ27XXX_REG_AI, false);
 	if (curr < 0) {
@@ -1794,8 +1803,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = di->cache.flags < 0 ? 0 : 1;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		if (!(di->opts & BQ27XXX_O_LENOVO_CURRENT))
+			return -EINVAL;
+		fallthrough;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		ret = bq27xxx_battery_current(di, val);
+		ret = bq27xxx_battery_current(di, psp, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = bq27xxx_simple_value(di->cache.capacity, val);
@@ -1890,6 +1903,19 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
+	/* The J716F ships a generic ti,bq27541 node in its Kona DTB. */
+	if (di->chip == BQ27541 && of_machine_is_compatible("qcom,kona")) {
+		struct device_node *hw;
+
+		hw = of_find_compatible_node(NULL, NULL, "lenovo,hardware_info");
+		if (hw)
+			di->opts |= BQ27XXX_O_LENOVO_CURRENT;
+		of_node_put(hw);
+	}
+	if (psy_desc->properties == bq27541_props &&
+	    !(di->opts & BQ27XXX_O_LENOVO_CURRENT))
+		psy_desc->num_properties--;
+
 	psy_desc->get_property = bq27xxx_battery_get_property;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 

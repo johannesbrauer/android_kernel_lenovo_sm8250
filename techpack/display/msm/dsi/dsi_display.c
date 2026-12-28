@@ -6752,12 +6752,16 @@ int dsi_display_set_mode(struct dsi_display *display,
 	adjust_timing_by_ctrl_count(display, &adj_mode);
 
 	if (!display->panel->cur_mode) {
-		display->panel->cur_mode =
-			kzalloc(sizeof(struct dsi_display_mode), GFP_KERNEL);
-		if (!display->panel->cur_mode) {
+		struct dsi_display_mode *cur_mode;
+
+		cur_mode = kzalloc(sizeof(*cur_mode), GFP_KERNEL);
+		if (!cur_mode) {
 			rc = -ENOMEM;
 			goto error;
 		}
+		mutex_lock(&display->panel->panel_lock);
+		display->panel->cur_mode = cur_mode;
+		mutex_unlock(&display->panel->panel_lock);
 	}
 
 	/*For dynamic DSI setting, use specified clock rate */
@@ -6782,7 +6786,9 @@ int dsi_display_set_mode(struct dsi_display *display,
 			timing.h_active, timing.v_active,
 			timing.refresh_rate);
 
+	mutex_lock(&display->panel->panel_lock);
 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
+	mutex_unlock(&display->panel->panel_lock);
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
