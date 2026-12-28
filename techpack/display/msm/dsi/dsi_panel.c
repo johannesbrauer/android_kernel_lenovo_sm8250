@@ -2539,13 +2539,15 @@ static int dsi_panel_parse_bl_config(struct dsi_panel *panel)
 		"qcom,mdss-dsi-bl-inverted-dbv");
 
 	/*
-	 * rm69380 (EDO AMOLED) takes the DCS 0x51 payload in big-endian
-	 * (its init sequence uses "51 07 ff"), while the generic MIPI
-	 * helper sends little-endian.  The stock DT does not carry the
-	 * inverted-dbv flag, so the runtime DBV is byte-swapped and the
-	 * panel brightness becomes a sawtooth as the slider moves.
+	 * Both rm69380 and rm692e6 (EDO AMOLED) take the DCS 0x51 payload in
+	 * big-endian (their init and highlight sequences use "51 07 ff" /
+	 * "51 0f ff"), while the generic MIPI helper sends little-endian.
+	 * Stock ZUI 15 swaps the 2-byte payload in mipi_dsi_dcs_write()
+	 * rather than setting qcom,mdss-dsi-bl-inverted-dbv in DT; without
+	 * bl_inverted_dbv=true here, runtime DBV is byte-swapped and panel
+	 * brightness flickers as a sawtooth on every brightness change.
 	 */
-	if (strstr(panel->name, "rm69380"))
+	if (strstr(panel->name, "rm69380") || strstr(panel->name, "rm692e6"))
 		panel->bl_config.bl_inverted_dbv = true;
 
 	pr_info("[dsi_panel] %s: bl_inverted_dbv=%d\n", panel->name,
