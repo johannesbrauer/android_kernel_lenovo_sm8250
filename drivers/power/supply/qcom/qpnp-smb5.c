@@ -2143,11 +2143,12 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		 * Stock latches the cycle-count ladder instead of the
 		 * incoming value (@0x8bdcfe0 votes the cached ladder
 		 * FV; the incoming profile value is only logged).
-		 * Keep the incoming-value behaviour only when no
-		 * cycle count can be read.
+		 * Fail safe to 4.2V if exfg cycle count is unavailable
+		 * so an aged pack is never charged at 4.4V before exfg
+		 * binds or on an I2C read error.
 		 */
 		if (smblib_get_fv_by_cycle_count(chg, &fv_uv) < 0)
-			fv_uv = val->intval;
+			fv_uv = min(val->intval, 4200000);
 		chg->batt_profile_fv_uv = fv_uv;
 		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, fv_uv);
 		break;

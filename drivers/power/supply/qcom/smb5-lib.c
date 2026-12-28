@@ -1232,9 +1232,18 @@ static int smblib_notifier_call(struct notifier_block *nb,
 	}
 
 	if (!strcmp(psy->desc->name, BQ27541_PSY_NAME)) {
-		if (!chg->exfg_psy)
+		if (!chg->exfg_psy) {
+			int fv_uv;
+
 			chg->exfg_psy =
 				power_supply_get_by_name(BQ27541_PSY_NAME);
+			if (chg->exfg_psy && chg->fv_votable &&
+			    !smblib_get_fv_by_cycle_count(chg, &fv_uv)) {
+				chg->batt_profile_fv_uv = fv_uv;
+				vote(chg->fv_votable, BATT_PROFILE_VOTER,
+				     true, fv_uv);
+			}
+		}
 	}
 
 	if (chg->jeita_configured == JEITA_CFG_NONE)

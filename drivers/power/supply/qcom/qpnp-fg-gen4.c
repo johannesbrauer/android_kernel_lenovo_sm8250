@@ -2087,13 +2087,6 @@ static int fg_gen4_get_batt_profile(struct fg_dev *fg)
 	if (rc < 0)
 		return rc;
 
-	/*
-	 * The generic profile targets a 4.4V pack. This tablet's pack is a
-	 * 4.2V one; the stock kernel caps the charger at 4.2V as well.
-	 * vbatt_full (the FG's internal full threshold) stays as provided.
-	 */
-	fg->bp.float_volt_uv = 4200000;
-
 	return 0;
 }
 
