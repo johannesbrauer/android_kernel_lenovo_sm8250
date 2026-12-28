@@ -96,6 +96,66 @@ static int tpd_status;
 static int kb_status;
 static int hall_status;
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X
+/* Match enum ts_notify_event in goodix_ts_core.h */
+#define GOODIX_NOTIFY_SUSPEND	3
+#define GOODIX_NOTIFY_RESUME	4
+extern int goodix_ts_register_notifier(struct notifier_block *nb);
+extern int goodix_ts_unregister_notifier(struct notifier_block *nb);
+#endif
+
+static struct delayed_work connectwake_work;
+static struct wakeup_source *kbwakesource;
+static struct notifier_block hid_drm_notifier;
+static bool hid_wake_registered;
+
+static void hid_connectwake_work(struct work_struct *work)
+{
+	report_powerkey();
+	pr_info("%s kb_power_flag==%d\n", __func__, kb_power_flag);
+}
+
+static int register_input_pwkey(void)
+{
+	int err;
+
+	pr_info("%s\n", __func__);
+	kb_input = input_allocate_device();
+	if (!kb_input) {
+		pr_err("failed to allocate kb_input device\n");
+		return -ENOMEM;
+	}
+
+	__set_bit(EV_KEY, kb_input->evbit);
+	__set_bit(KEY_POWER, kb_input->keybit);
+	kb_input->name = "kb_input";
+
+	err = input_register_device(kb_input);
+	if (err) {
+		pr_err("%s: failed to register: %d\n", __func__, err);
+		input_free_device(kb_input);
+		kb_input = NULL;
+		return err;
+	}
+
+	return 0;
+}
+
+static int hid_drm_notifier_callback(struct notifier_block *self,
+				     unsigned long event, void *data)
+{
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X
+	if (event == GOODIX_NOTIFY_SUSPEND) {
+		hid_suspend_flag = true;
+		pr_info("hid-drm notifier callback suspend irq wake.\n");
+	} else if (event == GOODIX_NOTIFY_RESUME) {
+		hid_suspend_flag = false;
+		pr_info("hid-drm notifier callback resume.\n");
+	}
+#endif
+	return 0;
+}
+
 /* Lenovo Keyboard Pack for Tab P11 Pro (stock "hid-over-i2c 17EF:610B") */
 #define LENOVO_KB_PRODUCT_ID	0x610b
 
@@ -197,6 +257,7 @@ struct i2c_hid {
 	 * calls in the IRQ handler.
 	 */
 	bool			power_flag;
+	bool			wake_owner;
 	struct mutex		reset_lock;
 
 	unsigned long		sleep_delay;
@@ -610,17 +671,29 @@ static void i2c_hid_handle_kbconnect(struct i2c_hid *ihid)
 	}
 
 	if (kb_connect) {
+		kb_power_flag = 1;
 		if (!ihid->power_flag) {
 			int ret;
 
 			pr_info("hid kbconnect connect .\n");
 			ret = hidinput_connect(hid, 0);
-			if (ret)
+			if (ret) {
 				dev_warn(&ihid->client->dev,
 					 "kbconnect: hidinput_connect failed: %d\n",
 					 ret);
-			else
+			} else {
 				ihid->power_flag = true;
+				if (hid_wake_registered &&
+				    hid->vendor == USB_VENDOR_ID_LENOVO &&
+				    hid->product == LENOVO_KB_PRODUCT_ID) {
+					schedule_delayed_work(&connectwake_work,
+							      msecs_to_jiffies(40));
+					pr_info("hid wake up-----200.\n");
+					if (kbwakesource)
+						pm_wakeup_ws_event(kbwakesource,
+								   200, false);
+				}
+			}
 		}
 
 		/*
@@ -643,9 +716,12 @@ static void i2c_hid_handle_kbconnect(struct i2c_hid *ihid)
 			pr_info("touchpad hall disable .\n");
 	} else if (ihid->power_flag) {
 		/* Stock prints a constant 0 here (mov w1, wzr). */
+		kb_power_flag = 0;
 		pr_info("hid kbconnect disconnect .power_flag==%d\n", 0);
 		hidinput_disconnect(hid);
 		ihid->power_flag = false;
+	} else {
+		kb_power_flag = 0;
 	}
 }
 
@@ -1386,6 +1462,11 @@ static int i2c_hid_probe(struct i2c_client *client,
 	if (ret < 0)
 		goto err_pm;
 
+	ret = device_init_wakeup(&client->dev, true);
+	if (ret)
+		dev_warn(&client->dev, "hid device_init_wakeup failed: %d\n",
+			 ret);
+
 	hid = hid_allocate_device();
 	if (IS_ERR(hid)) {
 		ret = PTR_ERR(hid);
@@ -1408,11 +1489,29 @@ static int i2c_hid_probe(struct i2c_client *client,
 
 	ihid->quirks = i2c_hid_lookup_quirk(hid->vendor, hid->product);
 
+	if (hid->vendor == USB_VENDOR_ID_LENOVO &&
+	    hid->product == LENOVO_KB_PRODUCT_ID &&
+	    !hid_wake_registered) {
+		INIT_DELAYED_WORK(&connectwake_work, hid_connectwake_work);
+		kbwakesource = wakeup_source_register(&client->dev,
+						      "keyboardwake");
+		if (register_input_pwkey())
+			pr_err("failed to register_input_pwkey\n");
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X
+		hid_drm_notifier.notifier_call = hid_drm_notifier_callback;
+		if (goodix_ts_register_notifier(&hid_drm_notifier))
+			dev_err(&client->dev,
+				"Unable to register hid drm notifier.\n");
+#endif
+		hid_wake_registered = true;
+		ihid->wake_owner = true;
+	}
+
 	ret = hid_add_device(hid);
 	if (ret) {
 		if (ret != -ENODEV)
 			hid_err(client, "can't add hid device: %d\n", ret);
-		goto err_mem_free;
+		goto err_wake_cleanup;
 	}
 
 	/*
@@ -1436,7 +1535,31 @@ static int i2c_hid_probe(struct i2c_client *client,
 
 	return 0;
 
-err_mem_free:
+err_wake_cleanup:
+	if (ihid->wake_owner) {
+		unsigned long flags;
+		struct input_dev *old_kb;
+
+		/* Stop the IRQ handler before tearing down wake state. */
+		free_irq(client->irq, ihid);
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X
+		goodix_ts_unregister_notifier(&hid_drm_notifier);
+#endif
+		hid_wake_registered = false;
+		ihid->wake_owner = false;
+		cancel_delayed_work_sync(&connectwake_work);
+		spin_lock_irqsave(&hid_pwkey_lock, flags);
+		old_kb = kb_input;
+		kb_input = NULL;
+		spin_unlock_irqrestore(&hid_pwkey_lock, flags);
+		if (old_kb)
+			input_unregister_device(old_kb);
+		wakeup_source_unregister(kbwakesource);
+		kbwakesource = NULL;
+		hid_destroy_device(hid);
+		goto err_pm;
+	}
+
 	hid_destroy_device(hid);
 
 err_irq:
@@ -1474,9 +1597,29 @@ static int i2c_hid_remove(struct i2c_client *client)
 	 */
 	ihid->power_flag = false;
 
-	hid_destroy_device(hid);
-
 	free_irq(client->irq, ihid);
+
+	if (ihid->wake_owner) {
+		unsigned long flags;
+		struct input_dev *old_kb;
+
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GT738X
+		goodix_ts_unregister_notifier(&hid_drm_notifier);
+#endif
+		hid_wake_registered = false;
+		ihid->wake_owner = false;
+		cancel_delayed_work_sync(&connectwake_work);
+		spin_lock_irqsave(&hid_pwkey_lock, flags);
+		old_kb = kb_input;
+		kb_input = NULL;
+		spin_unlock_irqrestore(&hid_pwkey_lock, flags);
+		if (old_kb)
+			input_unregister_device(old_kb);
+		wakeup_source_unregister(kbwakesource);
+		kbwakesource = NULL;
+	}
+
+	hid_destroy_device(hid);
 
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
@@ -1521,8 +1664,6 @@ static int i2c_hid_suspend(struct device *dev)
 	if (!pm_runtime_suspended(dev)) {
 		/* Save some power */
 		i2c_hid_set_power(client, I2C_HID_PWR_SLEEP);
-
-		disable_irq(client->irq);
 	}
 
 	if (device_may_wakeup(&client->dev)) {
@@ -1533,6 +1674,7 @@ static int i2c_hid_suspend(struct device *dev)
 			hid_warn(hid, "Failed to enable irq wake: %d\n",
 				wake_status);
 	} else {
+		disable_irq(client->irq);
 		regulator_bulk_disable(ARRAY_SIZE(ihid->pdata.supplies),
 				       ihid->pdata.supplies);
 	}
@@ -1543,6 +1685,7 @@ static int i2c_hid_suspend(struct device *dev)
 static int i2c_hid_resume(struct device *dev)
 {
 	int ret;
+	int i;
 	struct i2c_client *client = to_i2c_client(dev);
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
 	struct hid_device *hid = ihid->hid;
@@ -1556,6 +1699,7 @@ static int i2c_hid_resume(struct device *dev)
 
 		if (ihid->pdata.post_power_delay_ms)
 			msleep(ihid->pdata.post_power_delay_ms);
+		enable_irq(client->irq);
 	} else if (ihid->irq_wake_enabled) {
 		wake_status = disable_irq_wake(client->irq);
 		if (!wake_status)
@@ -1570,21 +1714,16 @@ static int i2c_hid_resume(struct device *dev)
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 
-	enable_irq(client->irq);
-
-	/* Instead of resetting device, simply powers the device on. This
-	 * solves "incomplete reports" on Raydium devices 2386:3118 and
-	 * 2386:4B33 and fixes various SIS touchscreens no longer sending
-	 * data after a suspend/resume.
-	 *
-	 * However some ALPS touchpads generate IRQ storm without reset, so
-	 * let's still reset them here.
-	 */
-	if (ihid->quirks & I2C_HID_QUIRK_RESET_ON_RESUME)
-		ret = i2c_hid_hwreset(client);
-	else
+	mdelay(1);
+	for (i = 0; i < 5; i++) {
 		ret = i2c_hid_set_power(client, I2C_HID_PWR_ON);
+		if (!ret)
+			break;
+		i2c_hid_dbg(ihid, "i2c_hid_set power fail, retry i==%d\n", i);
+		mdelay(50);
+	}
 
+	ret = i2c_hid_hwreset(client);
 	if (ret)
 		return ret;
 

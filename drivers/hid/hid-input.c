@@ -36,6 +36,37 @@
 
 #define unk	KEY_UNKNOWN
 
+#ifdef CONFIG_I2C_HID
+bool hid_suspend_flag;
+EXPORT_SYMBOL_GPL(hid_suspend_flag);
+int kb_power_flag;
+EXPORT_SYMBOL_GPL(kb_power_flag);
+struct input_dev *kb_input;
+EXPORT_SYMBOL_GPL(kb_input);
+DEFINE_SPINLOCK(hid_pwkey_lock);
+EXPORT_SYMBOL_GPL(hid_pwkey_lock);
+
+void report_powerkey(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hid_pwkey_lock, flags);
+	if (!hid_suspend_flag || !kb_input) {
+		spin_unlock_irqrestore(&hid_pwkey_lock, flags);
+		return;
+	}
+
+	input_event(kb_input, EV_KEY, KEY_POWER, 1);
+	input_sync(kb_input);
+	input_event(kb_input, EV_KEY, KEY_POWER, 0);
+	input_sync(kb_input);
+	hid_suspend_flag = false;
+	spin_unlock_irqrestore(&hid_pwkey_lock, flags);
+	pr_info("%s wake screen\n", __func__);
+}
+EXPORT_SYMBOL_GPL(report_powerkey);
+#endif
+
 static const unsigned char hid_keyboard[256] = {
 	  0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
 	 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
@@ -1353,6 +1384,23 @@ void hidinput_hid_event(struct hid_device *hid, struct hid_field *field, struct 
 	    usage->usage_index < field->maxusage &&
 	    value == field->value[usage->usage_index])
 		return;
+
+#ifdef CONFIG_I2C_HID
+	if (hid_suspend_flag && kb_power_flag == 1 &&
+	    hid->vendor == USB_VENDOR_ID_LENOVO && hid->product == 0x610b &&
+	    usage->type == EV_KEY && value == 1) {
+		if (usage->code != KEY_COFFEE) {
+			input_event(input, EV_KEY, KEY_POWER, 1);
+			input_sync(input);
+			input_event(input, EV_KEY, KEY_POWER, 0);
+			input_sync(input);
+			pr_info("%s report power key.\n", __func__);
+			hid_suspend_flag = false;
+			return;
+		}
+		pr_info("%s coffee pass-through\n", __func__);
+	}
+#endif
 
 	/* report the usage code as scancode if the key status has changed */
 	if (usage->type == EV_KEY &&

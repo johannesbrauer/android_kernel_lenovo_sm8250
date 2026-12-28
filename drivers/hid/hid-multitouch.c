@@ -1394,6 +1394,13 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
 	struct hid_field *field = report->field[0];
 	struct mt_report_data *rdata;
 
+#ifdef CONFIG_I2C_HID
+	if (hid_suspend_flag) {
+		report_powerkey();
+		return;
+	}
+#endif
+
 	if (!(hid->claimed & HID_CLAIMED_INPUT))
 		return;
 

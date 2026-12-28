@@ -892,6 +892,14 @@ extern void hidinput_report_event(struct hid_device *hid, struct hid_report *rep
 extern int hidinput_connect(struct hid_device *hid, unsigned int force);
 extern void hidinput_disconnect(struct hid_device *);
 
+#ifdef CONFIG_I2C_HID
+extern bool hid_suspend_flag;
+extern int kb_power_flag;
+extern struct input_dev *kb_input;
+extern spinlock_t hid_pwkey_lock;
+extern void report_powerkey(void);
+#endif
+
 int hid_set_field(struct hid_field *, unsigned, __s32);
 int hid_input_report(struct hid_device *, int type, u8 *, u32, int);
 int hidinput_find_field(struct hid_device *hid, unsigned int type, unsigned int code, struct hid_field **field);
