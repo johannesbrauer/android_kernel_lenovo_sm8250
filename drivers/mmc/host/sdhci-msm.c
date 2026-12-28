@@ -35,6 +35,7 @@
 #include <linux/clk/qcom.h>
 
 #include "sdhci-msm.h"
+#include "sdhci-bh201.h"
 #include "sdhci-pltfm.h"
 #include "cqhci.h"
 #include "cqhci-crypto-qti.h"
@@ -362,10 +363,7 @@ enum vdd_io_level {
 	VDD_IO_SET_LEVEL,
 };
 
-enum dll_init_context {
-	DLL_INIT_NORMAL = 0,
-	DLL_INIT_FROM_CX_COLLAPSE_EXIT,
-};
+/* enum dll_init_context moved to sdhci-msm.h */
 
 static unsigned int sdhci_msm_get_sup_clk_rate(struct sdhci_host *host,
 						u32 req_clk);
@@ -501,7 +499,7 @@ static int sdhci_msm_config_auto_tuning_cmd(struct sdhci_host *host,
 	return rc;
 }
 
-static int msm_config_cm_dll_phase(struct sdhci_host *host, u8 phase)
+int msm_config_cm_dll_phase(struct sdhci_host *host, u8 phase)
 {
 	int rc = 0;
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -580,7 +578,7 @@ out:
  * selected DLL clock output phase.
  */
 
-static int msm_find_most_appropriate_phase(struct sdhci_host *host,
+int msm_find_most_appropriate_phase(struct sdhci_host *host,
 				u8 *phase_table, u8 total_phases)
 {
 	int ret;
@@ -717,7 +715,7 @@ static inline void msm_cm_dll_set_freq(struct sdhci_host *host)
 }
 
 /* Initialize the DLL (Programmable Delay Line ) */
-static int msm_init_cm_dll(struct sdhci_host *host,
+int msm_init_cm_dll(struct sdhci_host *host,
 				enum dll_init_context init_context)
 {
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -1145,7 +1143,7 @@ out:
 	return ret;
 }
 
-static int sdhci_msm_hs400_dll_calibration(struct sdhci_host *host)
+int sdhci_msm_hs400_dll_calibration(struct sdhci_host *host)
 {
 	int ret = 0;
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -1186,7 +1184,7 @@ out:
 	return ret;
 }
 
-static void sdhci_msm_set_mmc_drv_type(struct sdhci_host *host, u32 opcode,
+void sdhci_msm_set_mmc_drv_type(struct sdhci_host *host, u32 opcode,
 		u8 drv_type)
 {
 	struct mmc_command cmd = {0};
@@ -3197,6 +3195,16 @@ static void sdhci_msm_set_redriver(struct sdhci_host *host, bool on)
 		spin_unlock_irqrestore(&host->lock, flags);
 	}
 
+#ifdef CONFIG_MMC_SDHCI_BH201
+	if (!strcmp(host->hw_name, BH201_HOST_NAME)) {
+		ggc_dll_voltage_init(host);
+		if (!on && gpio_is_valid(pdata->status_gpio) &&
+		    !gpio_get_value(pdata->status_gpio))
+			ggc_tuning_result_reset(host);
+		ggc_chip_init();
+	}
+#endif
+
 	gpio_set_value(pdata->pwr_gpio, on);
 }
 
@@ -5150,7 +5158,12 @@ static void sdhci_msm_hw_reset(struct sdhci_host *host)
 static struct sdhci_ops sdhci_msm_ops = {
 	.set_uhs_signaling = sdhci_msm_set_uhs_signaling,
 	.check_power_status = sdhci_msm_check_power_status,
+#ifdef CONFIG_MMC_SDHCI_BH201
+	.platform_execute_tuning = sdhci_bht_execute_tuning,
+	.set_timeout = sdhci_bht_set_timeout,
+#else
 	.platform_execute_tuning = sdhci_msm_execute_tuning,
+#endif
 	.enhanced_strobe = sdhci_msm_enhanced_strobe,
 	.toggle_cdr = sdhci_msm_toggle_cdr,
 	.get_max_segments = sdhci_msm_max_segs,

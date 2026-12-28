@@ -20,6 +20,7 @@
 #include <linux/mmc/card.h>
 #include <linux/mmc/mmc.h>
 #include <linux/mmc/sd.h>
+#include <linux/mmc/sdhci-bh201.h>
 
 #include "core.h"
 #include "card.h"
@@ -1101,6 +1102,10 @@ retry:
 	if (card->csd.dsr_imp && host->dsr_req)
 		mmc_set_dsr(host);
 
+#ifdef CONFIG_MMC_SDHCI_BH201
+	bht_load(host, card);
+#endif
+
 	/*
 	 * Select card, as all following commands rely on that.
 	 */
@@ -1251,6 +1256,9 @@ out:
 		mmc_sd_remove(host);
 
 		mmc_claim_host(host);
+#ifdef CONFIG_MMC_SDHCI_BH201
+		bht_card_removed(host);
+#endif
 		mmc_detach_bus(host);
 		mmc_power_off(host);
 		mmc_release_host(host);

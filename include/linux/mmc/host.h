@@ -634,6 +634,13 @@ struct mmc_host {
 	bool crash_on_err;	/* crash the system on error */
 	bool need_hw_reset;
 	atomic_t active_reqs;
+#ifdef CONFIG_MMC_SDHCI_BH201
+	u8 bht_degrade_to_sd20;
+	u8 bht_card_removed;
+	u8 bht_degrade_retry;
+	u8 bht_degrade_cnt;
+	u32 bht_uhs_mode;
+#endif
 	unsigned long		private[0] ____cacheline_aligned;
 };
 

@@ -467,6 +467,13 @@ config MMC_SDHCI_MSM
 
 	  If unsure, say N.
 
+config MMC_SDHCI_BH201
+	bool "BayHub BH201 SD Redriver GGC Tuning Support"
+	depends on MMC_SDHCI_MSM
+	help
+	  Say Y here to enable BayHub BH201 GGC 2D RX/TX tuning support
+	  for SD3.0 SDR104/SDR50 cards on the Lenovo TB-J716F.
+
 config MMC_MXC
 	tristate "Freescale i.MX21/27/31 or MPC512x Multimedia Card support"
 	depends on ARCH_MXC || PPC_MPC512x

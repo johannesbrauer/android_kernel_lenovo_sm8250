@@ -95,6 +95,9 @@ struct mmc_command {
 
 	unsigned int		retries;	/* max number of retries */
 	int			error;		/* command error */
+#ifdef CONFIG_MMC_SDHCI_BH201
+	u32			err_int_status;	/* SDHCI INT_STATUS on error */
+#endif
 
 /*
  * Standard errno values are used for errors, but some have specific
@@ -125,6 +128,9 @@ struct mmc_data {
 	unsigned int		blocks;		/* number of blocks */
 	unsigned int		blk_addr;	/* block address */
 	int			error;		/* data error */
+#ifdef CONFIG_MMC_SDHCI_BH201
+	u32			err_int_status;	/* SDHCI INT_STATUS on error */
+#endif
 	unsigned int		flags;
 
 #define MMC_DATA_WRITE		BIT(8)

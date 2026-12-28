@@ -11,6 +11,12 @@
 #include <linux/pm_qos.h>
 #include <linux/reset.h>
 #include "sdhci-pltfm.h"
+#include "sdhci-bh201.h"
+
+enum dll_init_context {
+	DLL_INIT_NORMAL = 0,
+	DLL_INIT_FROM_CX_COLLAPSE_EXIT,
+};
 
 /* check IP CATALOG version */
 #define SDCC_IP_CATALOG 0x328
@@ -326,7 +332,20 @@ struct sdhci_msm_host {
 	bool vbias_skip_wa;
 	struct reset_control *core_reset;
 	u32 minor;
+#ifdef CONFIG_MMC_SDHCI_BH201
+	struct ggc_platform_t ggc;
+#endif
 };
+
+int msm_config_cm_dll_phase(struct sdhci_host *host, u8 phase);
+int msm_find_most_appropriate_phase(struct sdhci_host *host,
+				    u8 *phase_table, u8 total_phases);
+int msm_init_cm_dll(struct sdhci_host *host,
+		    enum dll_init_context init_context);
+int sdhci_msm_hs400_dll_calibration(struct sdhci_host *host);
+void sdhci_msm_set_mmc_drv_type(struct sdhci_host *host, u32 opcode,
+				u8 drv_type);
+int sdhci_msm_execute_tuning(struct sdhci_host *host, u32 opcode);
 
 extern char *saved_command_line;
 
