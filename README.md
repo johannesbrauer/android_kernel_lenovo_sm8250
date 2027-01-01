@@ -2,6 +2,8 @@
 
 Kernel source tree used by the Lenovo TB-J716F (`p11_pro_plus`) crDroid 17 port.
 
+Build status: the full crDroid 17 build completes with this tree; runtime has not been manually tested on the device.
+
 ## Origin and attribution
 
 The device-specific kernel tree was started by David Wronek (`ungeskriptet`) as `android_kernel_lenovo_sm8250` for the Lenovo TB-J716F:
